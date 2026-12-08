@@ -1,0 +1,29 @@
+name: Build Windows EXE
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build folder version
+        run: pyinstaller --noconfirm --windowed --name NurerAnkaPC main.py
+      - name: Build single-file version
+        run: pyinstaller --noconfirm --onefile --windowed --name NurerAnkaPC-single --distpath dist1 --workpath build1 --specpath spec1 main.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NurerAnkaPC-folder
+          path: dist/NurerAnkaPC
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NurerAnkaPC-single-exe
+          path: dist1/NurerAnkaPC-single.exe

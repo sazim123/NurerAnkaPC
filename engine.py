@@ -2,9 +2,10 @@
 """engine.py — ছবি থেকে স্ট্রোক বানানোর ইঞ্জিন (স্ক্রিন-পিক্সেল মাপে)।
 
 মোড:
+  outline : কালো আকারের সীমানা — প্রতিটা আকার একটানা বদ্ধ রেখায় (অটোফিল দিয়ে ভরার জন্য)
+  fill    : আউটলাইন + ভেতরে ফাঁকহীন সলিড ভরাট (শুধু আকারের ভেতরেই চলে)
   sketch  : ফটো -> রেখাচিত্র (Canny এজ)
   lineart : কালো রেখা ধরে আঁকা (স্কেলিটন)
-  fill    : কালো অংশের আউটলাইন + ভরাট (হ্যাচিং)
   shade   : গ্রে-টোন ছায়া (ক্রস-হ্যাচিং, ৪ স্তর)
   color   : রঙ ভাগ করে প্রতি রঙ আলাদা স্তরে
 """
@@ -16,9 +17,10 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 MODES = [
+    ("outline", "🔲 আউটলাইন — কালো আকারের সীমানা (অটোফিল দিয়ে ভরবেন) • দ্রুত ও নিখুঁত"),
+    ("fill", "⬛ সলিড ভরাট — আউটলাইন + ভেতরে ফাঁক ছাড়া ভরাট"),
     ("sketch", "✏️ স্কেচ — ফটো থেকে রেখা বের করে আঁকবে"),
     ("lineart", "🖋 লাইন-আর্ট — কালো রেখা/লেখা ধরে আঁকবে"),
-    ("fill", "⬛ ভরাট — কালো অংশের আউটলাইন + ভরাট"),
     ("shade", "🌗 ছায়া — গ্রে-টোন ক্রস-হ্যাচিং (ফটো/পোর্ট্রেট)"),
     ("color", "🎨 রঙিন — রঙ ভাগ করে প্রতি রঙ আলাদা"),
 ]
@@ -26,11 +28,12 @@ MODES = [
 
 @dataclass
 class Params:
-    mode: str = "sketch"
+    mode: str = "outline"
     detail: int = 100       # প্রসেসিং রেজোলিউশন % (কম = দ্রুত)
     thr: int = 0            # কালো-সীমা (০ = অটো)
     edge: int = 10          # স্কেচ: রেখার পরিমাণ
-    gap: int = 4            # হ্যাচিং-এর দূরত্ব (পিক্সেল)
+    gap: int = 4            # ছায়ার হ্যাচিং দূরত্ব (পিক্সেল)
+    brush: int = 3          # গেম/অ্যাপের ব্রাশের মোটা (পিক্সেল)
     levels: int = 4         # ছায়ার স্তর ১–৪
     colors: int = 5         # রঙের সংখ্যা
     minlen: int = 6         # এর চেয়ে ছোট রেখা বাদ
@@ -40,9 +43,9 @@ class Params:
     ask_color: bool = True  # রঙিনে প্রতি রঙের আগে থামবে
     rot: int = 0
     flip: bool = False
-    speed: int = 1500       # পিক্সেল/সেকেন্ড
+    speed: int = 1200       # পিক্সেল/সেকেন্ড
     delay: int = 5          # শুরুর আগে অপেক্ষা (সেকেন্ড)
-    jump_ms: int = 8        # কলম নামানোর আগে বিরতি (মিলিসেকেন্ড)
+    pen_ms: int = 45        # কলম ওঠা-নামার বিরতি (মিলিসেকেন্ড)
 
     @staticmethod
     def from_dict(d):
@@ -308,6 +311,139 @@ def hatch(mask, angle, spacing, min_run=3, gap_merge=2):
     return join_strokes(strokes, spacing * 1.6)
 
 
+# ---------------------------------------------------------------- আকার ধরে আউটলাইন + সলিড ভরাট
+def closed_smooth(c, eps):
+    """কনট্যুর মসৃণ করে বদ্ধ লাইন বানায় (সিঁড়ি-ভাব কমে)"""
+    p = c.reshape(-1, 2).astype(np.float32)
+    if len(p) >= 8:
+        for _ in range(2):
+            p = (np.roll(p, 1, 0) + 2 * p + np.roll(p, -1, 0)) / 4.0
+    ap = cv2.approxPolyDP(p.reshape(-1, 1, 2), eps, True).reshape(-1, 2).astype(np.float32)
+    if len(ap) < 2:
+        return None
+    return np.vstack([ap, ap[:1]])
+
+
+def _inside(pm, a, b):
+    d = float(np.hypot(b[0] - a[0], b[1] - a[1]))
+    n = int(d) + 2
+    xs = np.rint(np.linspace(a[0], b[0], n)).astype(np.int32)
+    ys = np.rint(np.linspace(a[1], b[1], n)).astype(np.int32)
+    h, w = pm.shape
+    if xs.min() < 0 or ys.min() < 0 or xs.max() >= w or ys.max() >= h:
+        return False
+    return bool(pm[ys, xs].all())
+
+
+def snake_fill(reg, step):
+    """আকারের ভেতরে সারি-সারি লাইন; পাশের সারির সাথে কেবল আকারের ভেতর দিয়েই জোড়া লাগে"""
+    h, w = reg.shape
+    pm = cv2.dilate(reg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    maxd = step * 3.0 + 3.0
+    out = []
+    cur = None
+    k = 0
+    for y in range(0, h, max(1, int(step))):
+        row = reg[y].astype(np.int8)
+        dv = np.diff(row, prepend=0, append=0)
+        st = np.flatnonzero(dv == 1)
+        en = np.flatnonzero(dv == -1) - 1
+        runs = [(int(a), int(b)) for a, b in zip(st, en) if b - a >= 1]
+        if k % 2:
+            runs = [(b, a) for a, b in reversed(runs)]
+        for a, b in runs:
+            p0 = (float(a), float(y))
+            p1 = (float(b), float(y))
+            if cur is not None and np.hypot(p0[0] - cur[-1][0], p0[1] - cur[-1][1]) <= maxd \
+                    and _inside(pm, cur[-1], p0):
+                cur.append(p0)
+                cur.append(p1)
+            else:
+                if cur is not None:
+                    out.append(np.array(cur, np.float32))
+                cur = [p0, p1]
+        k += 1
+    if cur is not None:
+        out.append(np.array(cur, np.float32))
+    return out
+
+
+def groups_from_mask(mu, k, brush, fill, minarea, outline=True):
+    """মাস্ক -> আকারভিত্তিক গ্রুপ। প্রতি গ্রুপ = একটা আকারের সব স্ট্রোক (বাইরের সীমা, ভেতরের ফাঁকের সীমা, ভরাট)।
+    স্ট্রোকগুলো mu-র পিক্সেল স্পেসে (k গুণ বড়) থাকে।"""
+    mu = remove_small(mu, max(4, int(minarea)))
+    res = cv2.findContours(mu.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    contours, hier = res[-2], res[-1]
+    if hier is None:
+        return []
+    hier = hier[0]
+    step = max(1, int(brush) - 1) * k
+    eps = 0.35 * k
+    groups = []
+    for i, c in enumerate(contours):
+        if hier[i][3] != -1:
+            continue
+        cons = [c]
+        j = hier[i][2]
+        while j != -1:
+            cons.append(contours[j])
+            j = hier[j][0]
+        strokes = []
+        if outline or not fill:
+            for cc in cons:
+                s = closed_smooth(cc, eps)
+                if s is not None:
+                    strokes.append(s)
+        if fill:
+            x, y, w, h = cv2.boundingRect(c)
+            reg = np.zeros((h, w), np.uint8)
+            off = np.array([x, y], np.int32)
+            cv2.drawContours(reg, [c - off], -1, 255, -1)
+            holes = [hh - off for hh in cons[1:]]
+            if holes:
+                cv2.drawContours(reg, holes, -1, 0, -1)
+            for s in snake_fill(reg > 0, step):
+                strokes.append(s + off.astype(np.float32))
+        if strokes:
+            groups.append(strokes)
+    return groups
+
+
+def _rotate_closed(s, cur):
+    if len(s) < 4 or np.hypot(*(s[0] - s[-1])) > 1e-3:
+        return s
+    pts = s[:-1]
+    i = int(((pts - cur) ** 2).sum(1).argmin())
+    return np.vstack([pts[i:], pts[:i + 1]])
+
+
+def order_groups(groups):
+    """৩ডি-প্রিন্টারের মতো: একটা আকার শেষ করে তারপর সবচেয়ে কাছের পরের আকার"""
+    n = len(groups)
+    if n == 0:
+        return []
+    firsts = [g[0] for g in groups]
+    exact = n <= 1500
+    used = [False] * n
+    cur = np.array([0.0, 0.0], np.float32)
+    out = []
+    for _ in range(n):
+        best, bd = -1, None
+        for i in range(n):
+            if used[i]:
+                continue
+            f = firsts[i]
+            d = float(((f - cur) ** 2).sum(1).min()) if exact else float(((f[0] - cur) ** 2).sum())
+            if bd is None or d < bd:
+                best, bd = i, d
+        used[best] = True
+        g = groups[best]
+        g[0] = _rotate_closed(g[0], cur)
+        out.extend(g)
+        cur = g[-1][-1]
+    return out
+
+
 # ---------------------------------------------------------------- মোড অনুযায়ী মাস্ক
 def ink_mask(gray, thr, invert):
     g = cv2.GaussianBlur(gray, (0, 0), 0.8)
@@ -369,16 +505,19 @@ def build(img, aw, ah, p, progress=None):
         chains = trace_chains(sk, max(2, minlen))
         layers.append(Layer((0, 0, 0), order_strokes(simplify(chains), 2.5)))
 
-    elif p.mode == "fill":
-        m = ink_mask(gray, p.thr, p.invert)
-        m = remove_small(m, max(4, minlen))
-        strokes = []
-        if p.outline:
-            strokes += contour_strokes(m, minlen)
-        inner = cv2.erode(m.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-        if not inner.any():
-            inner = m
-        strokes += hatch(inner, 45, gap)
+    elif p.mode in ("outline", "fill"):
+        g = cv2.GaussianBlur(gray, (0, 0), 0.8)
+        if p.invert:
+            g = 255 - g
+        thr = int(p.thr)
+        if thr <= 0:
+            t, _ = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            thr = int(t)
+        big = max(g.shape)
+        k = 3 if big <= 700 else (2 if big <= 1300 else 1)
+        gu = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC) if k > 1 else g
+        groups = groups_from_mask(gu < thr, k, p.brush, p.mode == "fill", max(4, minlen * minlen // 2) * k * k)
+        strokes = [(s_ + 0.5) / k - 0.5 for s_ in order_groups(groups)]
         layers.append(Layer((0, 0, 0), strokes))
 
     elif p.mode == "shade":
@@ -410,16 +549,9 @@ def build(img, aw, ah, p, progress=None):
             lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
             if p.skip_white and lum >= 232:
                 continue
-            m = remove_small(labels == i, max(6, minlen))
-            if not m.any():
-                continue
-            strokes = []
-            if p.outline:
-                strokes += contour_strokes(m, minlen)
-            inner = cv2.erode(m.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-            if not inner.any():
-                inner = m
-            strokes += hatch(inner, 45, gap)
+            m = labels == i
+            groups = groups_from_mask(m, 1, p.brush, True, max(6, minlen), outline=p.outline)
+            strokes = order_groups(groups)
             if strokes:
                 layers.append(Layer(rgb, strokes, ask=p.ask_color))
     else:
@@ -429,7 +561,8 @@ def build(img, aw, ah, p, progress=None):
     sc = np.array([sx, sy], np.float32)
     for L in layers:
         L.strokes = [np.clip((s + 0.5) * sc - 0.5, 0, [fw - 1, fh - 1]).astype(np.float32) for s in L.strokes]
-    prev = render_preview(layers, fw, fh, max(1, int(round(gap * 0.8))) if p.mode in ("color", "fill") else 1)
+    pw_ = max(1, int(round(p.brush * min(sx, sy)))) if p.mode in ("outline", "fill", "color") else 1
+    prev = render_preview(layers, fw, fh, pw_)
     return Result(layers, fw, fh, prev)
 
 

@@ -6,7 +6,7 @@ import time
 import winmouse
 
 
-def estimate(layers, speed, jump_ms):
+def estimate(layers, speed, pen_ms):
     """আনুমানিক সময় (সেকেন্ড)"""
     length = 0.0
     n = 0
@@ -15,7 +15,7 @@ def estimate(layers, speed, jump_ms):
             n += 1
             for i in range(1, len(s)):
                 length += math.hypot(s[i][0] - s[i - 1][0], s[i][1] - s[i - 1][1])
-    return length / max(1.0, speed) + n * (jump_ms / 1000.0 + 0.008)
+    return length / max(1.0, speed) + n * (pen_ms * 2.7 / 1000.0 + 0.004)
 
 
 def fmt_time(sec):
@@ -84,14 +84,19 @@ class Drawer:
                 lx, ly = ix, iy
         return out
 
-    def _stroke(self, st, ox, oy, speed, step, jump_s):
-        pts = self._points(st, ox, oy, step)
+    def _stroke(self, st, ox, oy, speed, step, pen_s):
+        return self._run_pts(self._points(st, ox, oy, step), speed, pen_s)
+
+    def _run_pts(self, pts, speed, pen_s, post_s=None):
+        """pen_s: ফ্রেম-ভিত্তিক অ্যাপ/গেম যেন কলম ওঠা-নামা ঠিকমতো ধরে — তাই প্রতিটা ধাপে বিরতি"""
+        if post_s is None:
+            post_s = pen_s
         m = self.mouse
         x0, y0 = pts[0]
-        m.move(x0, y0)
-        self.sleep(jump_s)
+        m.move(x0, y0)              # কলম ওপরে থাকা অবস্থায় যাওয়া
+        self.sleep(pen_s)
         m.down()
-        self.sleep(0.003)
+        self.sleep(pen_s * 0.6)
         px, py = x0, y0
         due = self.clock()
         for x, y in pts[1:]:
@@ -105,31 +110,50 @@ class Drawer:
                 if self.stop:
                     return False
                 m.move(px, py)
-                self.sleep(0.02)
+                self.sleep(max(0.02, pen_s))
                 m.down()
-                self.sleep(0.003)
+                self.sleep(pen_s * 0.6)
                 due = self.clock()
             due += math.hypot(x - px, y - py) / speed
             self._pace(due)
             m.move(x, y)
             px, py = x, y
-        self.sleep(0.003)
+        self.sleep(pen_s * 0.5)     # শেষ বিন্দু যেন নথিভুক্ত হয়
         m.up()
+        self.sleep(post_s * 0.6)    # ছাড়া যেন নথিভুক্ত হয়, তারপর সরবে
         return True
 
+    def pen_test(self, x, y, delays, length, gap, speed=500.0):
+        """পাশাপাশি ছোট দাগ; প্রতি দাগের আগের বিরতি আলাদা। কোথায় জোড়া-রেখা আসে তা দেখে বিরতি ঠিক করা যায়"""
+        self.stop = False
+        self.paused = False
+        self._f8 = False
+        self.mouse.up()
+        ds = [d / 1000.0 for d in delays]
+        try:
+            for i, d in enumerate(ds):
+                x0 = x + i * (length + gap)
+                pts = [(x0, y), (x0 + length // 2, y), (x0 + length, y)]
+                post = ds[i + 1] if i + 1 < len(ds) else d
+                if not self._run_pts(pts, speed, d, post):
+                    return False
+            return True
+        finally:
+            self.mouse.up()
+
     # ---- সব স্তর
-    def run(self, layers, ox, oy, speed=1500.0, step=2.0, jump_ms=8):
+    def run(self, layers, ox, oy, speed=1200.0, step=2.0, pen_ms=45):
         self.stop = False
         self.paused = False
         self._f8 = False
         speed = max(50.0, float(speed))
         step = max(float(step), speed / 350.0)   # সেকেন্ডে ~৩৫০ ইভেন্টের বেশি নয়
-        jump_s = max(0.0, jump_ms / 1000.0)
+        pen_s = max(0.0, pen_ms / 1000.0)
         total = sum(len(L.strokes) for L in layers)
-        total_t = estimate(layers, speed, jump_ms)
+        total_t = estimate(layers, speed, pen_ms)
         done = 0
-        t_start = self.clock()
         try:
+            self.mouse.up()
             for L in layers:
                 if L.ask:
                     r, g, b = L.color
@@ -150,7 +174,7 @@ class Drawer:
                         if self.stop:
                             return False
                         self.status("আঁকছে…  (F8 = পজ, Esc = বন্ধ)", L.color)
-                    if not self._stroke(s, ox, oy, speed, step, jump_s):
+                    if not self._stroke(s, ox, oy, speed, step, pen_s):
                         return False
                     done += 1
                     if done % 5 == 0 or done == total:

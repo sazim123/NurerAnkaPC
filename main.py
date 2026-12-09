@@ -21,20 +21,21 @@ import drawer
 import engine
 from engine import Params, MODES
 
-PROC_KEYS = ("mode", "detail", "thr", "edge", "gap", "levels", "colors", "minlen",
+PROC_KEYS = ("mode", "detail", "thr", "edge", "gap", "brush", "levels", "colors", "minlen",
              "invert", "outline", "skip_white", "ask_color", "rot", "flip")
 
 SLIDERS = [
     ("ডিটেইল % (কম = দ্রুত)", "detail", 20, 100),
     ("কালো-সীমা (০ = অটো)", "thr", 0, 230),
-    ("স্কেচ: রেখার পরিমাণ", "edge", 2, 30),
-    ("হ্যাচিং দূরত্ব px (তুলির মাপ)", "gap", 2, 14),
-    ("ছায়ার স্তর (১–৪)", "levels", 1, 4),
-    ("রঙের সংখ্যা", "colors", 2, 12),
-    ("ছোট রেখা বাদ (px)", "minlen", 2, 40),
+    ("ব্রাশ মোটা px (গেমের ব্রাশ সাইজ)", "brush", 1, 15),
+    ("কলম বিরতি ms (জোড়া-দাগ হলে বাড়ান)", "pen_ms", 0, 250),
     ("আঁকার গতি (px/সেকেন্ড)", "speed", 200, 4000),
     ("শুরুর আগে অপেক্ষা (সেকেন্ড)", "delay", 0, 15),
-    ("কলম নামানোর বিরতি (ms)", "jump_ms", 0, 60),
+    ("ছোট আকার/রেখা বাদ (px)", "minlen", 2, 40),
+    ("স্কেচ: রেখার পরিমাণ", "edge", 2, 30),
+    ("ছায়া: হ্যাচিং দূরত্ব px", "gap", 2, 14),
+    ("ছায়ার স্তর (১–৪)", "levels", 1, 4),
+    ("রঙের সংখ্যা", "colors", 2, 12),
 ]
 
 
@@ -100,7 +101,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("নূরের আঁকা — PC")
-        root.geometry("1180x680")
+        root.geometry("1290x690")
         try:
             for n in ("TkDefaultFont", "TkTextFont", "TkMenuFont"):
                 tkfont.nametofont(n).configure(family="Nirmala UI", size=10)
@@ -170,31 +171,33 @@ class App:
             self.vars[key] = v
             ttk.Checkbutton(c1, text=text, variable=v).pack(anchor="w", pady=2)
         ttk.Separator(c1).pack(fill="x", pady=8)
-        ttk.Label(c1, text="F8 = পজ / চালু\nEsc = বন্ধ\nআঁকার সময় মাউস ধরবেন না।\n"
-                           "ড্রয়িং অ্যাপ অ্যাডমিন মোডে থাকলে\nএই অ্যাপও Run as administrator করুন।",
+        ttk.Label(c1, text="F8 = পজ / চালু\nEsc = বন্ধ\nআঁকার সময় মাউস ধরবেন না।\n\n"
+                           "প্রথমে ‘🧪 কলম টেস্ট’ করে দেখুন — দাগের\nমাঝে জোড়া-রেখা এলে ‘কলম বিরতি’ বাড়ান।\n\n"
+                           "গেমে অটোফিল থাকলে ‘🔲 আউটলাইন’ নিন:\nএক আকার শেষ করে পরের আকার, ফাঁকা\nজায়গায় কোনো দাগ পড়বে না।",
                   justify="left").pack(anchor="w")
 
         c2 = ttk.Frame(body)
         c2.pack(side="left", fill="y", padx=(0, 10))
-        for text, key, lo, hi in SLIDERS:
+        for i, (text, key, lo, hi) in enumerate(SLIDERS):
             v = tk.IntVar(value=int(getattr(self.p, key)))
             self.vars[key] = v
             tk.Scale(c2, from_=lo, to=hi, orient="horizontal", resolution=1, label=text,
-                     variable=v, length=240).pack(anchor="w")
+                     variable=v, length=215).grid(row=i // 2, column=i % 2, padx=4, pady=2, sticky="w")
 
         c3 = ttk.Frame(body)
         c3.pack(side="left", fill="both", expand=True)
-        self.canvas = tk.Canvas(c3, width=480, height=440, bg="#eeeeee", highlightthickness=1)
+        self.canvas = tk.Canvas(c3, width=420, height=440, bg="#eeeeee", highlightthickness=1)
         self.canvas.pack(fill="both", expand=True)
-        self.lbl_info = ttk.Label(c3, text="", wraplength=480, justify="left")
+        self.lbl_info = ttk.Label(c3, text="", wraplength=420, justify="left")
         self.lbl_info.pack(anchor="w", pady=4)
         row = ttk.Frame(c3)
         row.pack(fill="x", pady=4)
         ttk.Button(row, text="⚙ প্রসেস / প্রিভিউ", command=self.process).pack(side="left", padx=3)
         ttk.Button(row, text="▶ শুরু", command=self.start).pack(side="left", padx=3)
+        ttk.Button(row, text="🧪 কলম টেস্ট", command=self.pen_test).pack(side="left", padx=3)
         self.bar = ttk.Progressbar(c3, mode="determinate", maximum=100)
         self.bar.pack(fill="x", pady=4)
-        self.lbl_status = ttk.Label(c3, text="প্রস্তুত — ছবি বাছুন", wraplength=480, justify="left")
+        self.lbl_status = ttk.Label(c3, text="প্রস্তুত — ছবি বাছুন", wraplength=420, justify="left")
         self.lbl_status.pack(anchor="w")
 
     def _read(self):
@@ -392,25 +395,25 @@ class App:
         self.root.withdraw()
         threading.Thread(target=self._draw_thread, args=(r, area, p), daemon=True).start()
 
+    def _countdown(self, keys, n):
+        """False = Esc দিয়ে বাতিল"""
+        for k in range(int(n), 0, -1):
+            self.q.put(("hud", "শুরু হবে %d সেকেন্ডে… ড্রয়িং অ্যাপে একবার ক্লিক করে ফোকাস দিন (Esc = বাতিল)" % k, None))
+            winmouse.beep(800, 80)
+            t_end = time.time() + 1.0
+            while time.time() < t_end:
+                if keys.pressed(winmouse.VK_ESC):
+                    return False
+                time.sleep(0.03)
+        return True
+
     def _draw_thread(self, r, area, p):
         q = self.q
         mouse = None
         try:
             winmouse.time_begin_period()
             keys = winmouse.get_keys()
-            cancelled = False
-            for n in range(int(p.delay), 0, -1):
-                q.put(("hud", "শুরু হবে %d সেকেন্ডে… ড্রয়িং অ্যাপ ঠিক করে নিন (Esc = বাতিল)" % n, None))
-                winmouse.beep(800, 80)
-                t_end = time.time() + 1.0
-                while time.time() < t_end:
-                    if keys.pressed(winmouse.VK_ESC):
-                        cancelled = True
-                        break
-                    time.sleep(0.03)
-                if cancelled:
-                    break
-            if cancelled:
+            if not self._countdown(keys, p.delay):
                 q.put(("finished", False, "বাতিল করা হয়েছে"))
                 return
             ox = area[0] + (area[2] - r.fw) // 2
@@ -422,8 +425,53 @@ class App:
                 progress=lambda d, t, eta: q.put(("progress", d, t, eta)),
                 beep=winmouse.beep)
             q.put(("hud", "আঁকছে…  (F8 = পজ, Esc = বন্ধ)", None))
-            ok = dr.run(r.layers, ox, oy, p.speed, 2.0, p.jump_ms)
+            ok = dr.run(r.layers, ox, oy, p.speed, 2.0, p.pen_ms)
             q.put(("finished", ok, "ড্রয়িং শেষ ✔" if ok else "থামানো হয়েছে"))
+        except Exception:
+            q.put(("error", traceback.format_exc()))
+            q.put(("finished", False, "ত্রুটি হয়েছে"))
+        finally:
+            try:
+                if mouse is not None:
+                    mouse.up()
+            except Exception:
+                pass
+            winmouse.time_end_period()
+
+    # ------------------------------------------------ কলম টেস্ট
+    def pen_test(self):
+        if self.busy:
+            return
+        if not self.area:
+            messagebox.showinfo("এলাকা নেই", "আগে ‘এলাকা বাছুন’ — টেস্টের দাগ ওই এলাকার মাঝখানে পড়বে।")
+            return
+        self.p = self._read()
+        self._save()
+        self.busy = True
+        area, p = self.area, self.p
+        self.hud = Hud(self.root, area)
+        self.root.withdraw()
+        threading.Thread(target=self._test_thread, args=(area, p), daemon=True).start()
+
+    def _test_thread(self, area, p):
+        q = self.q
+        mouse = None
+        try:
+            winmouse.time_begin_period()
+            keys = winmouse.get_keys()
+            if not self._countdown(keys, max(3, p.delay)):
+                q.put(("finished", False, "বাতিল করা হয়েছে"))
+                return
+            mouse = winmouse.get_mouse()
+            dr = drawer.Drawer(mouse, keys, beep=winmouse.beep)
+            step = max(24, min(90, (area[2] - 30) // 6))
+            length = max(10, int(step * 0.45))
+            q.put(("hud", "টেস্ট চলছে…", None))
+            ok = dr.pen_test(area[0] + 15, area[1] + area[3] // 2, (0, 10, 20, 40, 80, 150),
+                             length, step - length)
+            q.put(("finished", ok, "টেস্ট শেষ" if ok else "থামানো হয়েছে"))
+            if ok:
+                q.put(("testdone",))
         except Exception:
             q.put(("error", traceback.format_exc()))
             q.put(("finished", False, "ত্রুটি হয়েছে"))
@@ -447,7 +495,7 @@ class App:
                     self.result, self.result_p, self.result_wh = msg[1], msg[2], msg[3]
                     self.busy = False
                     r = self.result
-                    est = drawer.estimate(r.layers, msg[2].speed, msg[2].jump_ms)
+                    est = drawer.estimate(r.layers, msg[2].speed, msg[2].pen_ms)
                     self._show(r.preview)
                     self.lbl_info.config(
                         text="স্ট্রোক: %d • স্তর: %d • আনুমানিক সময়: %s" % (r.count, len(r.layers), drawer.fmt_time(est)))
@@ -470,6 +518,15 @@ class App:
                     if self.hud:
                         self.hud.set("আঁকছে… %d%%  •  বাকি ~%s  (F8 = পজ, Esc = বন্ধ)" % (
                             100 * done // max(1, total), drawer.fmt_time(eta)))
+                elif kind == "testdone":
+                    messagebox.showinfo(
+                        "কলম টেস্টের ফল",
+                        "বাম থেকে ডানে ৬টা দাগ আঁকা হয়েছে। প্রতিটার আগের কলম-বিরতি:\n"
+                        "১ম: 0ms (আগে কিছু নেই)  ২য়: 10  ৩য়: 20  ৪র্থ: 40  ৫ম: 80  ৬ষ্ঠ: 150\n\n"
+                        "দাগগুলোর মাঝে যেখানে জোড়া-রেখা (আগের দাগের শেষ থেকে পরের দাগের শুরু) আছে, "
+                        "সেই বিরতি কম। যে দাগের আগে আর জোড়া-রেখা নেই, সেই ms-এর চেয়ে একটু বেশি "
+                        "‘কলম বিরতি’ স্লাইডারে দিন। সব জায়গায় জোড়া-রেখা থাকলে ২০০–২৫০ দিন।\n\n"
+                        "গেমে UNDO করে দাগগুলো মুছে নিন।")
                 elif kind == "finished":
                     self.busy = False
                     if self.hud:

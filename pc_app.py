@@ -1,0 +1,876 @@
+# -*- coding: utf-8 -*-
+"""
+নূরের আঁকা — PC (Windows)
+ছবি বেছে নিন → আঁকার জায়গা টেনে দিন → প্রসেস → শুরু।
+প্রোগ্রাম মাউস চালিয়ে আপনার ড্রয়িং অ্যাপে (Photoshop, Krita, Paint...) নিখুঁতভাবে এঁকে দেয়।
+হটকি: F8 = পজ/চালু, Esc = থামানো
+"""
+import base64
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import filedialog, messagebox, ttk
+
+import cv2
+import numpy as np
+
+import engine
+import library
+import painter
+import winmouse
+
+APP_NAME = "নূরের আঁকা — PC"
+
+DEFAULTS = {
+    'bw': True, 'white': False, 'thr': 128, 'colors': 4, 'skip_biggest': False,
+    'mode': 3, 'two_pass': True, 'brush_big': 10, 'brush_small': 5, 'ratio': 0.6,
+    'min_area': 6, 'step': 2, 'fill_step': 5, 'delay': 18, 'hold': 200, 'off': 1000,
+    'hotkeys': True, 'fill_pause': True, 'verify': True, 'verify_passes': 2,
+    'fg_pause': True, 'countdown': 4, 'mouse_mode': 'cursor',
+}
+
+def settings_path():
+    base = os.environ.get('APPDATA') or os.path.expanduser('~')
+    d = os.path.join(base, 'NurerAnka')
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return os.path.join(d, 'settings.json')
+
+
+def load_settings():
+    cfg = dict(DEFAULTS)
+    try:
+        with open(settings_path(), 'r', encoding='utf-8') as f:
+            cfg.update(json.load(f))
+    except Exception:
+        pass
+    return cfg
+
+
+def save_settings(cfg):
+    try:
+        with open(settings_path(), 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=1)
+    except Exception:
+        pass
+
+
+def hexcolor(bgr):
+    return '#%02x%02x%02x' % (int(bgr[2]), int(bgr[1]), int(bgr[0]))
+
+
+def fmt_time(sec):
+    sec = int(max(0, sec))
+    m, s = divmod(sec, 60)
+    if m == 0:
+        return "%d সেকেন্ড" % s
+    h, m = divmod(m, 60)
+    if h == 0:
+        return "%d মিনিট %d সেকেন্ড" % (m, s)
+    return "%d ঘণ্টা %d মিনিট" % (h, m)
+
+
+def bgr_to_photo(bgr, maxside):
+    h, w = bgr.shape[:2]
+    s = min(1.0, maxside / float(max(w, h)))
+    if s < 1.0:
+        bgr = cv2.resize(bgr, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode('.png', bgr)
+    return tk.PhotoImage(data=base64.b64encode(buf.tobytes()))
+
+
+class ScrollFrame(tk.Frame):
+    def __init__(self, master):
+        tk.Frame.__init__(self, master)
+        self.canvas = tk.Canvas(self, highlightthickness=0)
+        self.vsb = tk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
+        self.inner = tk.Frame(self.canvas)
+        self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
+        self.win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.win, width=e.width))
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.vsb.pack(side='right', fill='y')
+        self.canvas.bind_all('<MouseWheel>', self._wheel)
+
+    def _wheel(self, e):
+        try:
+            self.canvas.yview_scroll(int(-1 * (e.delta / 120)), 'units')
+        except Exception:
+            pass
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_settings()
+        self.img = None
+        self.fit = None              # (w, h) ছবির মাপ
+        self.rect = None             # (x0, y0, x1, y1) স্ক্রিনে নির্বাচিত জায়গা
+        self.layers = []
+        self.layer_stages = []
+        self.include = []
+        self.var_inc = []
+        self.q = queue.Queue()
+        self.painter = None
+        self.panel = None
+        self.photo_src = None
+        self.photo_prev = None
+        self.busy = False
+
+        f = tkfont.nametofont('TkDefaultFont')
+        try:
+            f.configure(family='Nirmala UI', size=10)
+            tkfont.nametofont('TkTextFont').configure(family='Nirmala UI', size=10)
+        except Exception:
+            pass
+        root.title(APP_NAME)
+        root.geometry('620x900')
+        self.sf = ScrollFrame(root)
+        self.sf.pack(fill='both', expand=True)
+        self.build_ui(self.sf.inner)
+        root.after(100, self.poll)
+
+    # ------------------------------------------------------------- UI
+    def build_ui(self, p):
+        c = self.cfg
+        pad = {'padx': 12, 'pady': 3, 'anchor': 'w'}
+        tk.Label(p, text="নূরের আঁকা — অটো ড্রয়িং (PC)", font=('Nirmala UI', 16, 'bold')).pack(**pad)
+        tk.Label(p, text="হটকি:  F8 = পজ / চালু     Esc = থামানো", fg='#0a6').pack(**pad)
+
+        tk.Button(p, text="১. ছবি বাছাই করুন", command=self.choose_image).pack(fill='x', padx=12, pady=4)
+        self.lbl_src = tk.Label(p, text="(ছবি বাছা হয়নি)")
+        self.lbl_src.pack(padx=12)
+
+        tk.Label(p, text="অথবা বস্তুর নাম লিখুন (বাংলা বা English) — যেমন: গরু, cow, cupcake, জিরাফ, বিড়াল, গাড়ি",
+                 wraplength=560, justify='left').pack(**{'padx': 12, 'pady': 3, 'anchor': 'w'})
+        self.v_obj = tk.StringVar(value='')
+        tk.Entry(p, textvariable=self.v_obj, width=34, font=('Nirmala UI', 12)).pack(anchor='w', padx=12)
+        orow = tk.Frame(p)
+        tk.Button(orow, text="বস্তু বানিয়ে নিন", command=self.draw_object).pack(side='left', padx=3)
+        tk.Button(orow, text="অনলাইনে খুঁজুন (পরীক্ষামূলক)", command=self.online_object).pack(side='left', padx=3)
+        orow.pack(anchor='w', padx=12, pady=3)
+        tk.Label(p, text="লাইব্রেরিতে আছে: " + ", ".join(library.all_names()), wraplength=560, justify='left',
+                 fg='#666').pack(anchor='w', padx=12)
+
+        tk.Button(p, text="২. আঁকার জায়গা টেনে বেছে নিন (ড্রয়িং অ্যাপের ক্যানভাসের ওপর)",
+                  command=self.select_area).pack(fill='x', padx=12, pady=4)
+        tk.Button(p, text="🔍 ক্যানভাস নিজে খুঁজে নিন (পরীক্ষামূলক; পরে টেনে ঠিক করা যাবে)",
+                  command=self.auto_area).pack(fill='x', padx=12, pady=2)
+        self.lbl_area = tk.Label(p, text="(জায়গা বাছা হয়নি)")
+        self.lbl_area.pack(**pad)
+
+        # ছবির ধরন
+        tk.Label(p, text="ছবির ধরন", font=('Nirmala UI', 11, 'bold')).pack(**pad)
+        self.v_bw = tk.IntVar(value=1 if c['bw'] else 0)
+        tk.Radiobutton(p, text="সাদা-কালো ছবি (একটা রঙের অংশ আঁকবে)", variable=self.v_bw, value=1,
+                       command=self.toggle_type).pack(**pad)
+        tk.Radiobutton(p, text="রঙিন ছবি (রঙ ভাগ করে ধাপে ধাপে আঁকবে)", variable=self.v_bw, value=0,
+                       command=self.toggle_type).pack(**pad)
+
+        self.box_bw = tk.Frame(p)
+        self.v_white = tk.IntVar(value=1 if c['white'] else 0)
+        tk.Label(self.box_bw, text="কোন রঙের অংশ আঁকবেন?").pack(anchor='w')
+        tk.Radiobutton(self.box_bw, text="কালো অংশ (সাদা অংশে কিছু আঁকবে না)", variable=self.v_white, value=0).pack(anchor='w')
+        tk.Radiobutton(self.box_bw, text="সাদা অংশ (কালো অংশে কিছু আঁকবে না)", variable=self.v_white, value=1).pack(anchor='w')
+        self.v_thr = tk.IntVar(value=c['thr'])
+        self.scale(self.box_bw, "সাদা-কালো সীমা", self.v_thr, 30, 230, 1)
+        self.box_bw.pack(fill='x', padx=24)
+
+        self.box_col = tk.Frame(p)
+        self.v_colors = tk.IntVar(value=c['colors'])
+        self.scale(self.box_col, "রঙের সংখ্যা (কয়টা রঙে ভাগ করবে)", self.v_colors, 2, 12, 1)
+        self.v_skip = tk.IntVar(value=1 if c['skip_biggest'] else 0)
+        tk.Checkbutton(self.box_col, text="সবচেয়ে বড় রঙ (সাধারণত ব্যাকগ্রাউন্ড) আঁকবেন না", variable=self.v_skip).pack(anchor='w')
+        self.box_col.pack(fill='x', padx=24)
+        self.toggle_type()
+
+        # আঁকার ধরন
+        tk.Label(p, text="আঁকার ধরন", font=('Nirmala UI', 11, 'bold')).pack(**pad)
+        self.v_mode = tk.IntVar(value=c['mode'])
+        tk.Radiobutton(p, text="আউটলাইন + অটো ফিল-ক্লিক (বাকেট) — সুপারিশ: বড় অংশ ফিল টুলে এক ক্লিকে ভরে, সবচেয়ে দ্রুত ও পরিষ্কার",
+                       variable=self.v_mode, value=3, wraplength=560, justify='left').pack(**pad)
+        tk.Radiobutton(p, text="পুরো ভরাট — আউটলাইন + ঠাসা ভরাট (সব অংশ ঠিক যেটুকু দরকার শুধু সেটুকুতেই)",
+                       variable=self.v_mode, value=0).pack(**pad)
+        tk.Radiobutton(p, text="শুধু আউটলাইন — একটানা বন্ধ রেখা (ভরাট নিজে বাকেট টুলে করবেন)",
+                       variable=self.v_mode, value=1).pack(**pad)
+        tk.Radiobutton(p, text="শুধু রেখা ধরে — লাইন আর্ট (প্রতিটা লাইন এক দাগে)",
+                       variable=self.v_mode, value=2).pack(**pad)
+
+        self.v_two = tk.IntVar(value=1 if c['two_pass'] else 0)
+        tk.Checkbutton(p, text="দুই ধাপে আঁকুন: বড় তুলিতে ভেতরটা দ্রুত, ছোট তুলিতে কিনারা ও সরু ডিটেইল (কম সময়, পুরো ডিটেইল)",
+                       variable=self.v_two, wraplength=560, justify='left').pack(**pad)
+        self.v_big = tk.IntVar(value=c['brush_big'])
+        self.v_small = tk.IntVar(value=c['brush_small'])
+        self.scale(p, "বড় তুলির সাইজ (px) — ড্রয়িং অ্যাপে যে সাইজ সেট করবেন", self.v_big, 3, 80, 1)
+        self.scale(p, "ছোট তুলির সাইজ (px) / এক ধাপে আঁকলে তুলির সাইজ", self.v_small, 1, 30, 1)
+        self.v_ratio = tk.DoubleVar(value=c['ratio'])
+        self.scale(p, "ভরাটের ঘনত্ব (ছোট = আরও ঠাসা, কোনো দাগ নেই; বড় = দ্রুত)", self.v_ratio, 0.3, 1.0, 0.05)
+        self.v_minarea = tk.IntVar(value=c['min_area'])
+        self.scale(p, "ছোট দাগ বাদ দেওয়া (px)", self.v_minarea, 0, 60, 1)
+        tk.Label(p, text="গতি ও বিরতি — সরু লাইন ধীরে, ঘন ভরাট দ্রুত; এক জায়গা থেকে অন্য জায়গায় যাওয়ার আগে কালি বন্ধ রেখে অপেক্ষা",
+                 wraplength=560, justify='left', font=('Nirmala UI', 10, 'bold')).pack(**pad)
+        pr = tk.Frame(p)
+        tk.Button(pr, text="সবচেয়ে ধীর/নিরাপদ (গেম)", command=lambda: self.preset('game')).pack(side='left', padx=3)
+        tk.Button(pr, text="মাঝারি", command=lambda: self.preset('mid')).pack(side='left', padx=3)
+        tk.Button(pr, text="দ্রুত (Photoshop/Krita)", command=lambda: self.preset('fast')).pack(side='left', padx=3)
+        pr.pack(anchor='w', padx=12, pady=2)
+        self.v_step = tk.IntVar(value=c['step'])
+        self.scale(p, "সরু লাইনের স্টেপ (px) — ছোট = মসৃণ ও ধীর", self.v_step, 1, 16, 1)
+        self.v_fstep = tk.IntVar(value=c['fill_step'])
+        self.scale(p, "ঘন ভরাটের স্টেপ (px) — এখানে জোরে চলবে", self.v_fstep, 1, 30, 1)
+        self.v_delay = tk.IntVar(value=c['delay'])
+        self.scale(p, "প্রতি নড়ার বিরতি (ms) — গেমে ১৮ (এক ফ্রেমের বেশি), Photoshop-এ ১-২", self.v_delay, 0, 60, 1)
+        self.v_hold = tk.IntVar(value=c['hold'])
+        self.scale(p, "জায়গায় পৌঁছে/শেষ বিন্দুতে অপেক্ষা (ms) — কলম নামানো-তোলার আগে", self.v_hold, 4, 600, 1)
+        self.v_off = tk.IntVar(value=c['off'])
+        self.scale(p, "কলম তোলার পর কালি বন্ধ রেখে অপেক্ষা (ms) — তারপরেই অন্য জায়গায় যাবে (গেমে ≥ ১০০০)", self.v_off, 0, 4000, 50)
+        self.v_hotkeys = tk.IntVar(value=1 if c['hotkeys'] else 0)
+        tk.Checkbutton(p, text="ফিল/ব্রাশ টুল নিজে চাপুক (ব্রাশ = B, ফিল = G — যেমন Roblox ড্রয়িং গেমে)",
+                       variable=self.v_hotkeys, wraplength=560, justify='left').pack(**pad)
+        self.v_fillp = tk.IntVar(value=1 if c['fill_pause'] else 0)
+        tk.Checkbutton(p, text="ফিল-ক্লিকের আগে পজ (আউটলাইন ঠিক আছে কিনা দেখে নেওয়ার জন্য)",
+                       variable=self.v_fillp, wraplength=560, justify='left').pack(**pad)
+        self.v_verify = tk.IntVar(value=1 if c['verify'] else 0)
+        tk.Checkbutton(p, text="স্মার্ট যাচাই: আঁকা শেষে স্ক্রিন দেখে ফাঁকা/অপূর্ণ অংশ খুঁজে আবার কালি করবে",
+                       variable=self.v_verify, wraplength=560, justify='left').pack(**pad)
+        self.v_vpass = tk.IntVar(value=c['verify_passes'])
+        self.scale(p, "যাচাই-মেরামতের সর্বোচ্চ পাস", self.v_vpass, 1, 4, 1)
+        self.v_count = tk.IntVar(value=c['countdown'])
+        self.scale(p, "শুরুর আগে অপেক্ষা (সেকেন্ড)", self.v_count, 2, 10, 1)
+        self.v_fg = tk.IntVar(value=1 if c['fg_pause'] else 0)
+        tk.Checkbutton(p, text="অন্য উইন্ডো সামনে এলে (নোটিফিকেশন/পপআপ) অটো পজ", variable=self.v_fg).pack(**pad)
+        self.v_mm = tk.StringVar(value=c['mouse_mode'])
+        tk.Label(p, text="মাউস পদ্ধতি (আঁকা না হলে অন্যটা চেষ্টা করুন):").pack(**pad)
+        rr = tk.Frame(p)
+        tk.Radiobutton(rr, text="সাধারণ", variable=self.v_mm, value='cursor').pack(side='left')
+        tk.Radiobutton(rr, text="সরাসরি ইনপুট (Photoshop/গেম)", variable=self.v_mm, value='input').pack(side='left', padx=10)
+        rr.pack(anchor='w', padx=24)
+
+        tk.Button(p, text="🎮 Roblox ড্রয়িং গেমের জন্য সেটিং এক ক্লিকে", command=self.roblox_preset,
+                  bg='#ffe9a8').pack(fill='x', padx=12, pady=4)
+        tk.Button(p, text="টেস্ট ড্র — ছোট নমুনা এঁকে সেটিং ঠিক আছে কিনা দেখুন", command=self.test_draw).pack(fill='x', padx=12, pady=2)
+        tk.Button(p, text="৩. প্রসেস করুন ও সময় দেখুন", command=self.process).pack(fill='x', padx=12, pady=8)
+        self.lbl_status = tk.Label(p, text="", wraplength=560, justify='left')
+        self.lbl_status.pack(**pad)
+        self.lbl_est = tk.Label(p, text="", font=('Nirmala UI', 11, 'bold'), fg='#06c', wraplength=560, justify='left')
+        self.lbl_est.pack(**pad)
+        self.box_layers = tk.Frame(p)
+        self.box_layers.pack(fill='x', padx=24)
+        self.lbl_prev = tk.Label(p)
+        self.lbl_prev.pack(padx=12, pady=4)
+
+        tk.Button(p, text="▶ ৪. শুরু করুন", bg='#2e9e4f', fg='white', font=('Nirmala UI', 13, 'bold'),
+                  command=self.start).pack(fill='x', padx=12, pady=10)
+        tk.Label(p, justify='left', wraplength=580, fg='#444', text=(
+            "কীভাবে ব্যবহার করবেন:\n"
+            "১) ড্রয়িং অ্যাপ/গেম খুলুন। তুলি হার্ড, ১০০% ওপাসিটি, স্টেডি/স্মুদিং সবচেয়ে কম রাখুন।\n"
+            "২) ড্রয়িং অ্যাপে তুলির সাইজ এখানকার ‘ছোট তুলি’-র px-এর সমান করুন।\n"
+            "৩) ছবি বাছুন বা বস্তুর নাম লিখুন → আঁকার জায়গা (নিজে টেনে বা অটো) → টেস্ট ড্র → প্রসেস → শুরু।\n"
+            "৪) প্রতি স্ট্রোকের পর কালি বন্ধ রেখে অপেক্ষা করে তবেই অন্য জায়গায় যায় — তাই লাফানো দাগ আসে না।\n"
+            "৫) রঙিন ছবিতে বড় রঙ আগে; প্রতি রঙের আগে পজ — ড্রয়িং অ্যাপে রঙ বেছে F8 চাপুন।\n"
+            "৬) শেষে প্রোগ্রাম স্ক্রিন দেখে ফাঁকা অংশ খুঁজে আবার কালি করে (স্মার্ট যাচাই)। যাচাইয়ের সময় মাউস ছোঁবেন না।\n"
+            "৭) পজ/চালু F8, থামাতে Esc। ফিল লিক করলে গেমের Undo (Z) চাপুন।")
+        ).pack(**pad)
+
+    def scale(self, parent, text, var, a, b, res):
+        tk.Label(parent, text=text, wraplength=560, justify='left').pack(anchor='w', padx=12 if parent is not self.box_bw and parent is not self.box_col else 0)
+        s = tk.Scale(parent, from_=a, to=b, resolution=res, orient='horizontal', variable=var, length=420)
+        s.pack(anchor='w', padx=12 if parent is not self.box_bw and parent is not self.box_col else 0)
+        return s
+
+    def toggle_type(self):
+        if self.v_bw.get() == 1:
+            self.box_col.pack_forget()
+            self.box_bw.pack(fill='x', padx=24)
+        else:
+            self.box_bw.pack_forget()
+            self.box_col.pack(fill='x', padx=24)
+
+    def read_ui(self):
+        c = self.cfg
+        c['bw'] = self.v_bw.get() == 1
+        c['white'] = self.v_white.get() == 1
+        c['thr'] = int(self.v_thr.get())
+        c['colors'] = int(self.v_colors.get())
+        c['skip_biggest'] = self.v_skip.get() == 1
+        c['mode'] = int(self.v_mode.get())
+        c['two_pass'] = self.v_two.get() == 1
+        c['brush_big'] = int(self.v_big.get())
+        c['brush_small'] = int(self.v_small.get())
+        c['ratio'] = float(self.v_ratio.get())
+        c['min_area'] = int(self.v_minarea.get())
+        c['step'] = int(self.v_step.get())
+        c['fill_step'] = int(self.v_fstep.get())
+        c['delay'] = int(self.v_delay.get())
+        c['hold'] = int(self.v_hold.get())
+        c['off'] = int(self.v_off.get())
+        c['verify'] = self.v_verify.get() == 1
+        c['verify_passes'] = int(self.v_vpass.get())
+        c['hotkeys'] = self.v_hotkeys.get() == 1
+        c['fill_pause'] = self.v_fillp.get() == 1
+        c['countdown'] = int(self.v_count.get())
+        c['fg_pause'] = self.v_fg.get() == 1
+        c['mouse_mode'] = self.v_mm.get()
+        save_settings(c)
+
+    def preset(self, name):
+        # (সরু স্টেপ, ভরাট স্টেপ, বিরতি ms, অপেক্ষা ms, কালি-বন্ধ ms)
+        vals = {'game': (2, 5, 18, 200, 1000), 'mid': (3, 6, 12, 80, 300), 'fast': (8, 12, 1, 4, 0)}[name]
+        self.v_step.set(vals[0])
+        self.v_fstep.set(vals[1])
+        self.v_delay.set(vals[2])
+        self.v_hold.set(vals[3])
+        self.v_off.set(vals[4])
+
+    def roblox_preset(self):
+        self.preset('game')
+        self.v_mode.set(3)
+        self.v_bw.set(1)
+        self.v_small.set(5)
+        self.v_hotkeys.set(1)
+        self.v_fillp.set(1)
+        self.v_fg.set(1)
+        self.toggle_type()
+        messagebox.showinfo(APP_NAME, "সেট হয়েছে: আউটলাইন + অটো ফিল, ধীর-নিরাপদ গতি, তুলি ৫px।\n"
+                                      "গেমে তুলির Thickness ৫ px রাখুন, স্টেডি/স্মুদিং কমান, রঙ কালো রাখুন।\n"
+                                      "আগে ‘টেস্ট ড্র’ দিয়ে দেখে নিন।")
+
+    # ------------------------------------------------------------- ছবি
+    def choose_image(self):
+        path = filedialog.askopenfilename(
+            title="ছবি বাছাই করুন",
+            filetypes=[("ছবি", "*.png *.jpg *.jpeg *.bmp *.webp"), ("সব ফাইল", "*.*")])
+        if not path:
+            return
+        img = engine.load_image(path)
+        if img is None:
+            messagebox.showerror(APP_NAME, "ছবি খোলা যায়নি")
+            return
+        self.set_image(img, "%s  (%d×%d)" % (os.path.basename(path), img.shape[1], img.shape[0]))
+
+    def set_image(self, img, label):
+        self.img = img
+        self.layers = []
+        self.layer_stages = []
+        self.lbl_src.configure(text=label)
+        self.photo_src = bgr_to_photo(img, 300)
+        self.lbl_prev.configure(image=self.photo_src)
+        self.lbl_status.configure(text="ছবি নেওয়া হয়েছে — এবার আঁকার জায়গা বেছে নিন")
+        self.lbl_est.configure(text="")
+        self.refresh_layer_list()
+
+    # ------------------------------------------------------------- বস্তুর নাম থেকে ছবি
+    def draw_object(self):
+        name = library.find(self.v_obj.get())
+        if name is None:
+            messagebox.showinfo(APP_NAME, "এই নামের বস্তু লাইব্রেরিতে নেই।\nআছে: " + ", ".join(library.all_names())
+                                + "\n\n‘অনলাইনে খুঁজুন’ চেষ্টা করতে পারেন।")
+            return
+        self.set_image(library.render(name, 600), "বস্তু: %s" % name)
+        self.v_bw.set(0)
+        self.v_colors.set(5)
+        self.v_skip.set(1)
+        self.toggle_type()
+
+    def online_object(self):
+        text = self.v_obj.get().strip()
+        if not text:
+            messagebox.showinfo(APP_NAME, "আগে বস্তুর নাম লিখুন")
+            return
+        self.lbl_status.configure(text="অনলাইনে খোঁজা হচ্ছে…")
+
+        def work():
+            img, msg = library.online_fetch(text)
+            self.q.put(('online', img, msg))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------- ক্যানভাস নিজে খোঁজা
+    def auto_area(self):
+        if self.img is None:
+            messagebox.showinfo(APP_NAME, "আগে ছবি বাছাই করুন")
+            return
+        self.root.withdraw()
+        self.root.after(700, self._auto_area_grab)
+
+    def _auto_area_grab(self):
+        shot = winmouse.grab_screen()
+        self.root.deiconify()
+        if shot is None:
+            messagebox.showerror(APP_NAME, "স্ক্রিন পড়া গেল না (শুধু Windows-এ চলে, Pillow লাগে)")
+            return
+        r = engine.detect_canvas(shot)
+        if r is None:
+            messagebox.showinfo(APP_NAME, "ক্যানভাস খুঁজে পাইনি — ড্রয়িং অ্যাপ সামনে রেখে আবার চেষ্টা করুন, বা নিজে টেনে বাছুন")
+            return
+        x, y, w, h = r
+        self.select_area(preset=(x, y, x + w, y + h))
+
+    # ------------------------------------------------------------- জায়গা বাছা
+    def select_area(self, preset=None):
+        if self.img is None:
+            messagebox.showinfo(APP_NAME, "আগে ছবি বাছাই করুন")
+            return
+        iw, ih = self.img.shape[1], self.img.shape[0]
+        self.root.withdraw()
+        top = tk.Toplevel(self.root)
+        top.attributes('-fullscreen', True)
+        top.attributes('-topmost', True)
+        top.attributes('-alpha', 0.35)
+        top.configure(bg='black')
+        cv = tk.Canvas(top, bg='black', highlightthickness=0, cursor='crosshair')
+        cv.pack(fill='both', expand=True)
+        st = {'p0': None, 'sel': preset}
+        cv.create_text(40, 30, anchor='nw', fill='white', font=('Nirmala UI', 16),
+                       text="ড্রয়িং অ্যাপের ক্যানভাসের ওপর মাউস টেনে জায়গা বাছুন (ছবি এর ভেতরে মাঝখানে বসবে)\n"
+                            "ছাড়লে সবুজ বক্স = আসল আঁকার জায়গা।  Enter = ঠিক আছে,  Esc = বাতিল/আবার")
+
+        def off():
+            return top.winfo_rootx(), top.winfo_rooty()
+
+        def draw_boxes():
+            cv.delete('box')
+            p0, sel = st['p0'], st['sel']
+            if not sel:
+                return
+            ox, oy = off()
+            x0, y0, x1, y1 = sel
+            cv.create_rectangle(x0 - ox, y0 - oy, x1 - ox, y1 - oy, outline='red', width=2, tags='box')
+            fw, fh = engine.fit_size(iw, ih, x1 - x0, y1 - y0)
+            fx = x0 + (x1 - x0 - fw) // 2
+            fy = y0 + (y1 - y0 - fh) // 2
+            cv.create_rectangle(fx - ox, fy - oy, fx + fw - ox, fy + fh - oy, outline='lime', width=3, tags='box')
+            cv.create_text(fx - ox + 6, fy - oy + 6, anchor='nw', fill='lime', font=('Nirmala UI', 14),
+                           text="%d×%d px" % (fw, fh), tags='box')
+
+        def press(e):
+            st['p0'] = (e.x_root, e.y_root)
+            st['sel'] = None
+
+        def drag(e):
+            if not st['p0']:
+                return
+            x0, y0 = st['p0']
+            st['sel'] = (min(x0, e.x_root), min(y0, e.y_root), max(x0, e.x_root), max(y0, e.y_root))
+            draw_boxes()
+
+        def release(e):
+            drag(e)
+
+        def accept(e=None):
+            sel = st['sel']
+            if not sel or sel[2] - sel[0] < 40 or sel[3] - sel[1] < 40:
+                return
+            x0, y0, x1, y1 = sel
+            fw, fh = engine.fit_size(iw, ih, x1 - x0, y1 - y0)
+            self.rect = sel
+            self.fit = (fw, fh)
+            self.layers = []
+            self.layer_stages = []
+            top.destroy()
+            self.root.deiconify()
+            self.lbl_area.configure(text="আঁকার জায়গা: %d×%d px  (স্ক্রিন %d,%d)" % (fw, fh, x0 + (x1 - x0 - fw) // 2, y0 + (y1 - y0 - fh) // 2))
+            self.lbl_status.configure(text="এবার ‘প্রসেস’ চাপুন")
+            self.refresh_layer_list()
+
+        def cancel(e=None):
+            top.destroy()
+            self.root.deiconify()
+
+        if preset:
+            top.after(150, draw_boxes)
+        cv.bind('<ButtonPress-1>', press)
+        cv.bind('<B1-Motion>', drag)
+        cv.bind('<ButtonRelease-1>', release)
+        top.bind('<Return>', accept)
+        top.bind('<Escape>', cancel)
+        top.focus_force()
+
+    # ------------------------------------------------------------- প্রসেস
+    def process(self):
+        if self.busy:
+            return
+        if self.img is None:
+            messagebox.showinfo(APP_NAME, "আগে ছবি বাছাই করুন")
+            return
+        if self.fit is None:
+            messagebox.showinfo(APP_NAME, "আগে আঁকার জায়গা বেছে নিন")
+            return
+        self.read_ui()
+        self.busy = True
+        self.lbl_status.configure(text="প্রসেস হচ্ছে… (বড় ছবিতে কয়েক সেকেন্ড লাগে)")
+        cfg = dict(self.cfg)
+        img = self.img
+        fit = self.fit
+        threading.Thread(target=self._process_worker, args=(cfg, img, fit), daemon=True).start()
+
+    def _process_worker(self, cfg, img, fit):
+        try:
+            w, h = fit
+            layers = engine.build_layers(img, w, h, bw=cfg['bw'], draw_white=cfg['white'], thr=cfg['thr'],
+                                         colors=cfg['colors'], min_area=cfg['min_area'],
+                                         skip_biggest=cfg['skip_biggest'])
+            if not layers:
+                self.q.put(('proc_err', "কিছু পাওয়া যায়নি — রঙ/সীমা বদলান"))
+                return
+            bs = float(cfg['brush_small'])
+            bb = float(cfg['brush_big'])
+            two = cfg['mode'] == 0 and cfg['two_pass'] and bb > bs * 1.5
+            layer_stages = []
+            for li, (col, mask) in enumerate(layers):
+                stages = []
+                if cfg['mode'] == 3:
+                    clicks = []
+                    s3 = engine.layer_strokes(mask, bs, 3, cfg['ratio'], 1e9, True, clicks)
+                    if s3:
+                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bs, 'strokes': s3,
+                                       'label': "রঙ %d: আউটলাইন, তুলি %d px" % (li + 1, bs)})
+                    if clicks:
+                        stages.append({'kind': 'click', 'tool': 'fill', 'color': col, 'brush': bs, 'strokes': [],
+                                       'points': clicks, 'label': "রঙ %d: ফিল-ক্লিক (%d জায়গা)" % (li + 1, len(clicks))})
+                    layer_stages.append(stages)
+                    continue
+                if two:
+                    a, b = engine.layer_strokes_two(mask, bb, bs, cfg['ratio'])
+                    if a:
+                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bb, 'strokes': a,
+                                       'label': "রঙ %d: বড় তুলি %d px" % (li + 1, bb)})
+                    if b:
+                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bs, 'strokes': b,
+                                       'label': "রঙ %d: ছোট তুলি %d px" % (li + 1, bs)})
+                else:
+                    s = engine.layer_strokes(mask, bs, cfg['mode'], cfg['ratio'])
+                    if s:
+                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bs, 'strokes': s,
+                                       'label': "রঙ %d: তুলি %d px" % (li + 1, bs)})
+                layer_stages.append(stages)
+            if cfg.get('verify'):
+                for (vcol, vmask), vst in zip(layers, layer_stages):
+                    if vst:
+                        vst[-1]['verify'] = {'mask': vmask, 'color': vcol}
+            # প্রিভিউ (বাকেট-ফিলসহ) ও লিক পরীক্ষা
+            prev = np.full((h, w, 3), 255, np.uint8)
+            first = layers[0][0]
+            if sum(first) / 3.0 > 170:
+                prev[:] = (32, 32, 32)
+            warn = ""
+            for (col, mask), stages in zip(layers, layer_stages):
+                can = np.zeros((h, w), np.uint8)
+                for stg in stages:
+                    if stg.get('kind') == 'click':
+                        ff = np.zeros((h + 2, w + 2), np.uint8)
+                        for (x, y) in stg['points']:
+                            xi, yi = int(round(x)), int(round(y))
+                            if 0 <= xi < w and 0 <= yi < h and can[yi, xi] == 0:
+                                cv2.floodFill(can, ff, (xi, yi), 255)
+                    else:
+                        can |= engine.simulate(stg['strokes'], w, h, stg['brush'])
+                prev[can > 0] = col
+                ink = can > 0
+                if cfg['mode'] == 3 and ink.sum() > 0 and (ink & ~mask).sum() > 0.5 * max(1, mask.sum()):
+                    warn = "  ⚠ ফিল লিক করতে পারে — তুলি একটু বড় করে আবার প্রসেস করুন"
+            self.q.put(('processed', layers, layer_stages, prev, warn))
+        except Exception as ex:
+            self.q.put(('proc_err', "সমস্যা: %s" % ex))
+
+    def refresh_layer_list(self):
+        for wdg in self.box_layers.winfo_children():
+            wdg.destroy()
+        self.var_inc = []
+        if len(self.layers) < 2:
+            return
+        tk.Label(self.box_layers, text="আঁকার ক্রম (বড় রঙ আগে) — যে রঙ আঁকবেন না তার টিক তুলে দিন:").pack(anchor='w')
+        for i, (col, mask) in enumerate(self.layers):
+            v = tk.IntVar(value=self.include[i] if i < len(self.include) and not self.include[i] is None else 1)
+            self.var_inc.append(v)
+            row = tk.Frame(self.box_layers)
+            tk.Label(row, bg=hexcolor(col), width=3).pack(side='left', padx=4)
+            area = 100.0 * mask.sum() / mask.size
+            tk.Checkbutton(row, text="রঙ %d — %.0f%% জায়গা" % (i + 1, area), variable=v,
+                           command=self.update_estimate).pack(side='left')
+            row.pack(anchor='w')
+
+    def selected_stages(self):
+        out = []
+        for i, stages in enumerate(self.layer_stages):
+            on = True
+            if i < len(self.var_inc):
+                on = self.var_inc[i].get() == 1
+            if on:
+                out.extend(stages)
+        return out
+
+    def update_estimate(self):
+        stages = self.selected_stages()
+        if not stages:
+            self.lbl_est.configure(text="অন্তত একটা রঙ বেছে রাখুন")
+            return
+        step = max(1, int(self.cfg['step']))
+        fstep = max(step, int(self.cfg['fill_step']))
+        delay = float(self.cfg['delay'])
+        hold = float(self.cfg['hold'])
+        off = float(self.cfg['off'])
+        total = 0.0
+        strokes = 0
+        clicks = 0
+        for stg in stages:
+            if stg.get('kind') == 'click':
+                total += engine.estimate_clicks(len(stg['points']), hold, off)
+                clicks += len(stg['points'])
+            else:
+                total += engine.estimate_seconds(stg['strokes'], step, delay, hold, off, fstep)
+                strokes += len(stg['strokes'])
+        pauses = max(0, len(stages) - 1)
+        self.lbl_est.configure(text="⏱ আনুমানিক সময়: %s  (স্ট্রোক %d, ফিল-ক্লিক %d%s)%s" % (
+            fmt_time(total), strokes, clicks,
+            ", মাঝে কয়েকবার পজ — রঙ/তুলি/টুল বদলাতে" if pauses else "",
+            "  + যাচাই-মেরামত" if self.cfg.get('verify') else ""))
+
+    # ------------------------------------------------------------- শুরু
+    def start(self):
+        if self.painter is not None:
+            return
+        if not self.layer_stages:
+            messagebox.showinfo(APP_NAME, "আগে ‘প্রসেস’ করুন")
+            return
+        self.read_ui()
+        stages = self.selected_stages()
+        if not stages:
+            messagebox.showinfo(APP_NAME, "অন্তত একটা রঙ বেছে রাখুন")
+            return
+        x0, y0, x1, y1 = self.rect
+        fw, fh = self.fit
+        origin = (x0 + (x1 - x0 - fw) // 2, y0 + (y1 - y0 - fh) // 2)
+        self._launch(stages, origin)
+
+    def test_draw(self):
+        if self.rect is None:
+            messagebox.showinfo(APP_NAME, "আগে আঁকার জায়গা বেছে নিন")
+            return
+        if self.painter is not None:
+            return
+        self.read_ui()
+        f32 = np.float32
+        sq = np.array([[20, 20], [120, 20], [120, 120], [20, 120], [20, 20], [120, 20], [120, 20]], f32)
+        diag = np.array([[160, 20], [260, 120]], f32)
+        zig = np.array([[20, 170], [60, 210], [100, 170], [140, 210], [180, 170], [220, 210]], f32)
+        dots = [np.array([[x, 260]], f32) for x in (30, 70, 110)]
+        strokes = [(0, sq), (1, diag), (2, zig)] + [(3 + i, d) for i, d in enumerate(dots)]
+        bs = float(self.cfg['brush_small'])
+        stages = [{'kind': 'draw', 'tool': 'brush', 'color': (0, 0, 0), 'brush': bs, 'strokes': strokes,
+                   'label': "টেস্ট: তুলি %d px" % bs}]
+        if self.cfg['mode'] == 3:
+            stages.append({'kind': 'click', 'tool': 'fill', 'color': (0, 0, 0), 'brush': bs, 'strokes': [],
+                           'points': [(70, 70)], 'label': "টেস্ট: ফিল-ক্লিক"})
+        x0, y0 = self.rect[0], self.rect[1]
+        self._launch(stages, (x0 + 10, y0 + 10), verify=False)
+
+    def _launch(self, stages, origin, verify=True):
+        if not winmouse.IS_WIN:
+            messagebox.showerror(APP_NAME, "এই প্রোগ্রাম এখন শুধু Windows-এ মাউস চালাতে পারে")
+            return
+        pcfg = {'step': self.cfg['step'], 'fill_step': self.cfg['fill_step'], 'delay_ms': self.cfg['delay'],
+                'hold_ms': self.cfg['hold'], 'off_ms': self.cfg['off'],
+                'fg_pause': self.cfg['fg_pause'], 'hotkeys': self.cfg['hotkeys'],
+                'fill_pause': self.cfg['fill_pause'], 'ratio': self.cfg['ratio'],
+                'verify': bool(self.cfg['verify'] and verify), 'verify_passes': self.cfg['verify_passes'],
+                'canvas': self.fit}
+        try:
+            mouse = winmouse.Mouse(self.cfg['mouse_mode'])
+        except Exception as ex:
+            messagebox.showerror(APP_NAME, str(ex))
+            return
+        keys = winmouse.Keys()
+        self.painter = painter.Painter(mouse, keys, stages, origin, pcfg, lambda k, **kw: self.q.put((k, kw)))
+        self.make_panel(stages)
+        self.root.withdraw()
+        self.count_down(int(self.cfg['countdown']))
+
+    def make_panel(self, stages):
+        pn = tk.Toplevel(self.root)
+        pn.title("আঁকা চলছে")
+        pn.attributes('-topmost', True)
+        try:
+            pn.attributes('-toolwindow', True)
+        except Exception:
+            pass
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        pw, ph = 400, 210
+        cands = [(sw - pw - 10, 10), (10, 10), (sw - pw - 10, sh - ph - 70), (10, sh - ph - 70)]
+        rc = self.rect
+
+        def overlap(c):
+            if rc is None:
+                return 0
+            ix = max(0, min(c[0] + pw, rc[2]) - max(c[0], rc[0]))
+            iy = max(0, min(c[1] + ph, rc[3]) - max(c[1], rc[1]))
+            return ix * iy
+        px, py = min(cands, key=overlap)
+        pn.geometry("+%d+%d" % (px, py))
+        pn.protocol('WM_DELETE_WINDOW', lambda: None)
+        self.panel = pn
+        self.pn_swatch = tk.Label(pn, width=4, bg=hexcolor(stages[0]['color']), relief='solid')
+        self.pn_swatch.grid(row=0, column=0, rowspan=2, padx=6, pady=6, sticky='ns')
+        self.pn_stage = tk.Label(pn, text=stages[0]['label'], anchor='w', width=36)
+        self.pn_stage.grid(row=0, column=1, columnspan=2, sticky='w')
+        self.pn_msg = tk.Label(pn, text="", anchor='w', fg='#06c', wraplength=300, justify='left')
+        self.pn_msg.grid(row=1, column=1, columnspan=2, sticky='w')
+        self.pn_bar = ttk.Progressbar(pn, length=300, maximum=100)
+        self.pn_bar.grid(row=2, column=0, columnspan=3, padx=6, pady=4)
+        self.pn_eta = tk.Label(pn, text="", anchor='w')
+        self.pn_eta.grid(row=3, column=0, columnspan=3, sticky='w', padx=6)
+        self.pn_btn = tk.Button(pn, text="পজ (F8)", width=12, command=self.toggle_pause)
+        self.pn_btn.grid(row=4, column=0, columnspan=2, padx=6, pady=6)
+        tk.Button(pn, text="থামান (Esc)", width=12, command=self.stop_draw).grid(row=4, column=2, padx=6, pady=6)
+
+    def count_down(self, n):
+        if self.painter is None:
+            return
+        if n > 0:
+            self.pn_msg.configure(text="%d সেকেন্ড পরে শুরু… ড্রয়িং অ্যাপ সামনে আনুন, রঙ ও তুলি ঠিক করুন" % n)
+            self.root.after(1000, lambda: self.count_down(n - 1))
+        else:
+            self.pn_msg.configure(text="আঁকা চলছে…")
+            threading.Thread(target=self.painter.run, daemon=True).start()
+
+    def toggle_pause(self):
+        pt = self.painter
+        if pt is None:
+            return
+        if pt.paused:
+            pt.resume()
+        else:
+            pt.pause()
+
+    def stop_draw(self):
+        if self.painter is not None:
+            self.painter.stop()
+
+    # ------------------------------------------------------------- থ্রেড থেকে আসা খবর
+    def poll(self):
+        try:
+            while True:
+                kind, data = self._get()
+                self.handle(kind, data)
+        except queue.Empty:
+            pass
+        except Exception:
+            pass
+        try:
+            if self.panel is not None and self.painter is not None:
+                x0 = self.panel.winfo_rootx()
+                y0 = self.panel.winfo_rooty()
+                self.painter.ignore_rects = [(x0, y0, x0 + self.panel.winfo_width(), y0 + self.panel.winfo_height())]
+        except Exception:
+            pass
+        self.root.after(100, self.poll)
+
+    def _get(self):
+        item = self.q.get_nowait()
+        if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], dict):
+            return item[0], item[1]
+        return item[0], list(item[1:])
+
+    def handle(self, kind, data):
+        if kind == 'proc_err':
+            self.busy = False
+            self.lbl_status.configure(text=data[0])
+        elif kind == 'processed':
+            layers, layer_stages, prev, warn = data
+            self.busy = False
+            self.layers = layers
+            self.layer_stages = layer_stages
+            self.include = [1] * len(layers)
+            self.refresh_layer_list()
+            self.photo_prev = bgr_to_photo(prev, 420)
+            self.lbl_prev.configure(image=self.photo_prev)
+            self.lbl_status.configure(text="প্রস্তুত ✔ — রঙের স্তর: %d টি%s" % (len(layers), warn))
+            self.update_estimate()
+        elif kind == 'stage' and self.panel is not None:
+            stg = data['stage']
+            self.pn_swatch.configure(bg=hexcolor(stg['color']))
+            self.pn_stage.configure(text="ধাপ %d/%d — %s" % (data['index'] + 1, data['count'], stg['label']))
+        elif kind == 'paused' and self.panel is not None:
+            if data.get('kind') == 'fill':
+                self.pn_msg.configure(text="⏸ আউটলাইন ঠিক আছে কিনা দেখুন। রঙ ঠিক থাকলে F8 চাপুন — এবার প্রতিটা এলাকার ভেতরে ফিল ক্লিক হবে", fg='#c40')
+                try:
+                    self.root.bell()
+                except Exception:
+                    pass
+            elif data.get('kind') in ('leak', 'tool'):
+                self.pn_msg.configure(text="⏸ %s — %s" % (data.get('msg', ''), 'F8 চাপুন'), fg='#c40')
+                try:
+                    self.root.bell()
+                except Exception:
+                    pass
+            elif data.get('kind') == 'change':
+                self.pn_msg.configure(text="⏸ ড্রয়িং অ্যাপে এই রঙ ও তুলির সাইজ ঠিক করুন, তারপর F8 চাপুন", fg='#c40')
+                try:
+                    self.root.bell()
+                except Exception:
+                    pass
+            else:
+                self.pn_msg.configure(text="⏸ %s — F8 চাপলে চলবে" % data.get('msg', 'পজ'), fg='#c40')
+            self.pn_btn.configure(text="চালু (F8)")
+        elif kind == 'online':
+            img, msg = data
+            if img is None:
+                self.lbl_status.configure(text=msg)
+            else:
+                self.set_image(img, msg)
+                self.v_bw.set(0)
+                self.v_colors.set(6)
+                self.v_skip.set(1)
+                self.toggle_type()
+        elif kind == 'verifying' and self.panel is not None:
+            self.pn_msg.configure(text="🔍 স্ক্রিন দেখে যাচাই হচ্ছে… (পাস %d/%d) — মাউস ছোঁবেন না" % (data['n'], data['total']), fg='#06c')
+        elif kind == 'repair' and self.panel is not None:
+            self.pn_msg.configure(text="🖌 ফাঁকা অংশ (%d px) আবার ভরা হচ্ছে — %d স্ট্রোক" % (data['missing'], data['n']), fg='#06c')
+        elif kind == 'verified' and self.panel is not None:
+            self.pn_msg.configure(text="✔ যাচাই শেষ — বাকি ফাঁকা: %d px" % data['missing'], fg='#080')
+        elif kind == 'verify_skip' and self.panel is not None:
+            self.pn_msg.configure(text="ℹ " + data.get('msg', ''), fg='#666')
+        elif kind == 'resumed' and self.panel is not None:
+            self.pn_msg.configure(text="আঁকা চলছে…", fg='#06c')
+            self.pn_btn.configure(text="পজ (F8)")
+        elif kind == 'progress' and self.panel is not None:
+            self.pn_bar['value'] = data['pct']
+            self.pn_eta.configure(text="%d%% — বাকি প্রায় %s" % (data['pct'], fmt_time(data['eta'])))
+        elif kind == 'finished':
+            res = data.get('result')
+            if self.panel is not None:
+                try:
+                    self.panel.destroy()
+                except Exception:
+                    pass
+            self.panel = None
+            self.painter = None
+            self.root.deiconify()
+            self.lbl_status.configure(text="ড্রয়িং শেষ ✔" if res == 'done' else "থামানো হয়েছে")
+            try:
+                self.root.bell()
+            except Exception:
+                pass
+
+
+def main():
+    winmouse.make_dpi_aware()
+    winmouse.fine_timer(True)
+    root = tk.Tk()
+    App(root)
+    try:
+        root.mainloop()
+    finally:
+        winmouse.fine_timer(False)
+
+
+if __name__ == '__main__':
+    main()

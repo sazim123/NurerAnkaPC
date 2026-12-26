@@ -1,578 +1,610 @@
 # -*- coding: utf-8 -*-
-"""engine.py — ছবি থেকে স্ট্রোক বানানোর ইঞ্জিন (স্ক্রিন-পিক্সেল মাপে)।
+"""
+নূরের আঁকা (PC) — আঁকার ইঞ্জিন (শুধু numpy + opencv)
 
-মোড:
-  outline : কালো আকারের সীমানা — প্রতিটা আকার একটানা বদ্ধ রেখায় (অটোফিল দিয়ে ভরার জন্য)
-  fill    : আউটলাইন + ভেতরে ফাঁকহীন সলিড ভরাট (শুধু আকারের ভেতরেই চলে)
-  sketch  : ফটো -> রেখাচিত্র (Canny এজ)
-  lineart : কালো রেখা ধরে আঁকা (স্কেলিটন)
-  shade   : গ্রে-টোন ছায়া (ক্রস-হ্যাচিং, ৪ স্তর)
-  color   : রঙ ভাগ করে প্রতি রঙ আলাদা স্তরে
+ধারণা:
+  * ছবিটা আঁকার জায়গার পিক্সেল মাপেই বানানো হয়, তাই প্রতিটা পাথ ১:১ স্ক্রিন পিক্সেলে।
+  * তুলির মাপ (px) জানা থাকে। যেসব অংশে তুলির বৃত্ত পুরোপুরি ঢোকে (E) সেখানে:
+        আউটলাইন (একটানা বন্ধ লাইন) + ঘন সারি-ভরাট (শুধু ওই অংশের ভেতরে)।
+    তুলির চেয়ে সরু অংশ (R) একটানা মাঝের রেখা (skeleton) ধরে এক দাগে।
+  * প্রতিটা আলাদা অংশ (ঠোঁট, নাক, চোখ...) পুরো শেষ করে তারপর পরের অংশ।
+  * এক স্ট্রোকের ভেতরে মাউস কখনো অংশের বাইরে যায় না; অংশ বদলাতে মাউস বাটন ছাড়া অবস্থায় সরে।
 """
 import math
-from dataclasses import dataclass, asdict, fields
-
-import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
-
-MODES = [
-    ("outline", "🔲 আউটলাইন — কালো আকারের সীমানা (অটোফিল দিয়ে ভরবেন) • দ্রুত ও নিখুঁত"),
-    ("fill", "⬛ সলিড ভরাট — আউটলাইন + ভেতরে ফাঁক ছাড়া ভরাট"),
-    ("sketch", "✏️ স্কেচ — ফটো থেকে রেখা বের করে আঁকবে"),
-    ("lineart", "🖋 লাইন-আর্ট — কালো রেখা/লেখা ধরে আঁকবে"),
-    ("shade", "🌗 ছায়া — গ্রে-টোন ক্রস-হ্যাচিং (ফটো/পোর্ট্রেট)"),
-    ("color", "🎨 রঙিন — রঙ ভাগ করে প্রতি রঙ আলাদা"),
-]
+import cv2
 
 
-@dataclass
-class Params:
-    mode: str = "outline"
-    detail: int = 100       # প্রসেসিং রেজোলিউশন % (কম = দ্রুত)
-    thr: int = 0            # কালো-সীমা (০ = অটো)
-    edge: int = 10          # স্কেচ: রেখার পরিমাণ
-    gap: int = 4            # ছায়ার হ্যাচিং দূরত্ব (পিক্সেল)
-    brush: int = 3          # গেম/অ্যাপের ব্রাশের মোটা (পিক্সেল)
-    levels: int = 4         # ছায়ার স্তর ১–৪
-    colors: int = 5         # রঙের সংখ্যা
-    minlen: int = 6         # এর চেয়ে ছোট রেখা বাদ
-    invert: bool = False    # উজ্জ্বল অংশ আঁকবে
-    outline: bool = True    # ভরাট/রঙিনে আউটলাইনও আঁকবে
-    skip_white: bool = True # রঙিনে সাদা/হালকা রঙ বাদ
-    ask_color: bool = True  # রঙিনে প্রতি রঙের আগে থামবে
-    rot: int = 0
-    flip: bool = False
-    speed: int = 1200       # পিক্সেল/সেকেন্ড
-    delay: int = 5          # শুরুর আগে অপেক্ষা (সেকেন্ড)
-    pen_ms: int = 45        # কলম ওঠা-নামার বিরতি (মিলিসেকেন্ড)
-
-    @staticmethod
-    def from_dict(d):
-        p = Params()
-        names = {f.name: f for f in fields(Params)}
-        for k, v in (d or {}).items():
-            if k in names:
-                try:
-                    setattr(p, k, type(getattr(p, k))(v))
-                except Exception:
-                    pass
-        return p
-
-    def to_dict(self):
-        return asdict(self)
+# ------------------------------------------------------------------ ছবি
+def load_image(path):
+    """ইউনিকোড পাথ সহ ছবি পড়ে (BGR)"""
+    return decode_image(np.fromfile(path, dtype=np.uint8))
 
 
-class Layer:
-    def __init__(self, color, strokes, ask=False):
-        self.color = color          # (r,g,b)
-        self.strokes = strokes      # [ndarray(N,2) float32] — ফিট-স্পেসে
-        self.ask = ask
+def decode_image(data):
+    """bytes/ndarray থেকে ছবি (BGR); স্বচ্ছ অংশ সাদা"""
+    img = cv2.imdecode(np.asarray(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+    if img is None:
+        return None
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    elif img.shape[2] == 4:
+        a = img[:, :, 3:4].astype(np.float32) / 255.0
+        rgb = img[:, :, :3].astype(np.float32)
+        img = (rgb * a + 255.0 * (1.0 - a)).astype(np.uint8)
+    return img
 
 
-class Result:
-    def __init__(self, layers, fw, fh, preview):
-        self.layers = layers
-        self.fw = fw
-        self.fh = fh
-        self.preview = preview
-
-    @property
-    def count(self):
-        return sum(len(l.strokes) for l in self.layers)
-
-    @property
-    def length(self):
-        t = 0.0
-        for l in self.layers:
-            for s in l.strokes:
-                if len(s) > 1:
-                    d = np.diff(s, axis=0)
-                    t += float(np.hypot(d[:, 0], d[:, 1]).sum())
-        return t
+def fit_size(iw, ih, bw, bh):
+    """ছবিকে বক্সের ভেতরে অনুপাত ঠিক রেখে বসানোর মাপ"""
+    s = min(bw / float(iw), bh / float(ih))
+    return max(8, int(round(iw * s))), max(8, int(round(ih * s)))
 
 
-# ---------------------------------------------------------------- ছবি লোড
-def load_image(path, rot=0, flip=False):
-    im = Image.open(path)
-    im = ImageOps.exif_transpose(im)
-    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-        im = im.convert("RGBA")
-        bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
-        bg.alpha_composite(im)
-        im = bg
-    im = im.convert("RGB")
-    if flip:
-        im = ImageOps.mirror(im)
-    r = rot % 4
-    if r:
-        im = im.rotate(-90 * r, expand=True)
-    return im
+def resize_to(img, w, h):
+    ih, iw = img.shape[:2]
+    interp = cv2.INTER_AREA if (w < iw or h < ih) else cv2.INTER_CUBIC
+    return cv2.resize(img, (w, h), interpolation=interp)
 
 
-def fit_size(iw, ih, aw, ah):
-    s = min(aw / float(iw), ah / float(ih))
-    return max(1, int(iw * s)), max(1, int(ih * s)), s
+# ------------------------------------------------------------------ মাস্ক পরিষ্কার
+def remove_small(mask, min_area):
+    """min_area-র চেয়ে ছোট দাগ বাদ"""
+    if min_area <= 1:
+        return mask
+    u = mask.astype(np.uint8)
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(u, connectivity=8)
+    if n <= 1:
+        return mask
+    keep = np.zeros(n, dtype=bool)
+    keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
+    return keep[lab]
 
 
-# ---------------------------------------------------------------- মর্ফোলজি / ট্রেসিং
-def thin(mask):
-    """Zhang–Suen চিকন করা (numpy)"""
-    a = np.pad(mask.astype(np.uint8), 1)
+def cleanup(mask, min_area):
+    m = remove_small(mask, min_area)
+    inv = remove_small(~m, min_area)      # ছোট ফুটো ভরাট
+    return ~inv
+
+
+# ------------------------------------------------------------------ রঙের স্তর
+def build_layers(img_bgr, w, h, bw=True, draw_white=False, thr=128, colors=4,
+                 min_area=6, skip_biggest=False):
+    """[(color_bgr(tuple), mask(bool HxW))] — বড় স্তর আগে"""
+    im = resize_to(img_bgr, w, h)
+    layers = []
+    if bw:
+        g = cv2.cvtColor(im, cv2.COLOR_BGR2GRAY)
+        m = (g >= thr) if draw_white else (g < thr)
+        m = cleanup(m, min_area)
+        col = (255, 255, 255) if draw_white else (0, 0, 0)
+        layers.append((col, m))
+    else:
+        data = im.reshape(-1, 3).astype(np.float32)
+        step = max(1, len(data) // 40000)
+        sample = data[::step]
+        k = int(max(2, min(colors, 12)))
+        crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
+        _, _, centers = cv2.kmeans(sample, k, None, crit, 3, cv2.KMEANS_PP_CENTERS)
+        d = ((data[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
+        lab = d.argmin(axis=1).reshape(h, w)
+        items = []
+        for j in range(k):
+            m = lab == j
+            a = int(m.sum())
+            if a == 0:
+                continue
+            items.append((a, tuple(int(v) for v in centers[j]), m))
+        items.sort(key=lambda t: -t[0])
+        for a, col, m in items:
+            m = cleanup(m, min_area)
+            if m.any():
+                layers.append((col, m))
+        if skip_biggest and len(layers) > 1:
+            layers.pop(0)
+    return layers
+
+
+# ------------------------------------------------------------------ চিকন করা (skeleton)
+def thin_zs(img):
+    """Zhang-Suen (numpy দিয়ে দ্রুত)"""
+    a = np.pad(img.astype(np.uint8), 1)
     while True:
         changed = False
         for step in (0, 1):
             p2 = a[:-2, 1:-1]; p3 = a[:-2, 2:]; p4 = a[1:-1, 2:]; p5 = a[2:, 2:]
             p6 = a[2:, 1:-1]; p7 = a[2:, :-2]; p8 = a[1:-1, :-2]; p9 = a[:-2, :-2]
             c = a[1:-1, 1:-1]
-            B = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
-            seq = [p2, p3, p4, p5, p6, p7, p8, p9, p2]
-            A = np.zeros(c.shape, np.uint8)
-            for k in range(8):
-                A += ((seq[k] == 0) & (seq[k + 1] == 1))
+            nb = (p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9).astype(np.int16)
+            tr = ((p2 == 0) & (p3 == 1)).astype(np.int16)
+            tr += ((p3 == 0) & (p4 == 1))
+            tr += ((p4 == 0) & (p5 == 1))
+            tr += ((p5 == 0) & (p6 == 1))
+            tr += ((p6 == 0) & (p7 == 1))
+            tr += ((p7 == 0) & (p8 == 1))
+            tr += ((p8 == 0) & (p9 == 1))
+            tr += ((p9 == 0) & (p2 == 1))
+            cond = (c == 1) & (nb >= 2) & (nb <= 6) & (tr == 1)
             if step == 0:
-                cond = ((p2 * p4 * p6) == 0) & ((p4 * p6 * p8) == 0)
+                cond &= ~((p2 == 1) & (p4 == 1) & (p6 == 1))
+                cond &= ~((p4 == 1) & (p6 == 1) & (p8 == 1))
             else:
-                cond = ((p2 * p4 * p8) == 0) & ((p2 * p6 * p8) == 0)
-            d = (c == 1) & (B >= 2) & (B <= 6) & (A == 1) & cond
-            if d.any():
-                inner = a[1:-1, 1:-1]
-                inner[d] = 0
+                cond &= ~((p2 == 1) & (p4 == 1) & (p8 == 1))
+                cond &= ~((p2 == 1) & (p6 == 1) & (p8 == 1))
+            if cond.any():
+                a[1:-1, 1:-1][cond] = 0
                 changed = True
         if not changed:
             break
     return a[1:-1, 1:-1].astype(bool)
 
 
-def remove_small(mask, minarea):
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
-    if n <= 1:
-        return mask
-    keep = stats[:, cv2.CC_STAT_AREA] >= minarea
-    keep[0] = False
-    return keep[lab]
+_NB = [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, 1), (-1, -1), (1, -1)]
 
 
-def trace_chains(sk, minlen=4):
-    """চিকন (১ পিক্সেল) স্কেলিটন থেকে একটানা রেখার তালিকা"""
-    a = np.pad(sk.astype(np.uint8), 1)
-    H, W = a.shape
-    ar = bytearray(a.tobytes())
-    vs = bytearray(H * W)
-    offs = (1, W, -1, -W, W + 1, W - 1, -W - 1, -W + 1)
-    deg = np.zeros(a.shape, np.uint8)
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dy or dx:
-                deg[1:-1, 1:-1] += a[1 + dy:H - 1 + dy, 1 + dx:W - 1 + dx]
-    ends = np.flatnonzero((a == 1) & (deg == 1))
-    rest = np.flatnonzero(a)
+def trace_skeleton(sk):
+    """skeleton -> লাইনের তালিকা [(N,2) int array (x,y)]"""
+    ys, xs = np.nonzero(sk)
+    pts = set(zip(xs.tolist(), ys.tolist()))
+    if not pts:
+        return []
+    vis = set()
 
-    def walk(i):
+    def nxt(p):
+        x, y = p
+        for dx, dy in _NB:
+            q = (x + dx, y + dy)
+            if q in pts and q not in vis:
+                return q
+        return None
+
+    def deg(p):
+        x, y = p
+        n = 0
+        for dx, dy in _NB:
+            if (x + dx, y + dy) in pts:
+                n += 1
+        return n
+
+    def walk(s):
         out = []
+        cur = s
         while True:
-            j = -1
-            for o in offs:
-                k = i + o
-                if ar[k] and not vs[k]:
-                    j = k
-                    break
-            if j < 0:
+            q = nxt(cur)
+            if q is None:
                 break
-            vs[j] = 1
-            out.append(j)
-            i = j
+            vis.add(q)
+            out.append(q)
+            cur = q
         return out
 
-    chains = []
-    for seq in (ends, rest):
-        for i in seq.tolist():
-            if vs[i]:
-                continue
-            vs[i] = 1
-            fwd = walk(i)
-            bwd = walk(i)
-            idx = bwd[::-1] + [i] + fwd
-            if len(idx) < minlen:
-                continue
-            arr = np.array(idx)
-            chains.append(np.stack([arr % W - 1, arr // W - 1], 1).astype(np.float32))
-    return chains
-
-
-def simplify(strokes, eps=0.8):
-    out = []
-    for s in strokes:
-        if len(s) < 3:
-            out.append(s)
+    res = []
+    order = [p for p in pts if deg(p) == 1] + sorted(pts)
+    for s in order:
+        if s in vis:
             continue
-        ap = cv2.approxPolyDP(s.reshape(-1, 1, 2), eps, False)
-        out.append(ap.reshape(-1, 2).astype(np.float32))
+        vis.add(s)
+        a = walk(s)
+        b = walk(s)
+        chain = list(reversed(b)) + [s] + a
+        res.append(np.array(chain, dtype=np.float32))
+    return res
+
+
+def chain_len(c):
+    if len(c) < 2:
+        return 0.0
+    d = np.diff(c, axis=0)
+    return float(np.sqrt((d ** 2).sum(axis=1)).sum())
+
+
+def simplify(c, eps=0.7, closed=False):
+    if len(c) < 3:
+        return c
+    a = c.reshape(-1, 1, 2).astype(np.float32)
+    r = cv2.approxPolyDP(a, eps, closed)
+    return r.reshape(-1, 2).astype(np.float32)
+
+
+# ------------------------------------------------------------------ ভরাটের সারি (অংশের ভেতরেই)
+def _inside(E, x0, y0, x1, y1):
+    n = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+    xs = np.rint(np.linspace(x0, x1, n)).astype(int)
+    ys = np.rint(np.linspace(y0, y1, n)).astype(int)
+    h, w = E.shape
+    if xs.min() < 0 or ys.min() < 0 or xs.max() >= w or ys.max() >= h:
+        return False
+    return bool(E[ys, xs].all())
+
+
+def fill_rows(E, spacing):
+    """E-র ভেতরে সার্পেন্টাইন সারি। শুধু ভেতরে থাকা সংযোগ জোড়া হয়; নইলে নতুন স্ট্রোক"""
+    h, w = E.shape
+    ys_any = np.nonzero(E.any(axis=1))[0]
+    if len(ys_any) == 0:
+        return []
+    y_first = int(ys_any[0])
+    y_last = int(ys_any[-1])
+    out = []
+    opn = []              # [pts(list of (x,y)), dir_right]
+    tol = spacing + 2.0
+    k = 0
+    seen = set()
+    while True:
+        y = int(round(y_first + k * spacing))
+        k += 1
+        if y > y_last:
+            break
+        if y in seen:
+            continue
+        seen.add(y)
+        row = E[y].astype(np.int8)
+        d = np.diff(np.concatenate(([0], row, [0])))
+        st = np.nonzero(d == 1)[0]
+        en = np.nonzero(d == -1)[0] - 1
+        used = [False] * len(opn)
+        nopn = []
+        for xs, xe in zip(st.tolist(), en.tolist()):
+            best = -1
+            bd = 1e9
+            for c in range(len(opn)):
+                if used[c]:
+                    continue
+                pts, dr = opn[c]
+                px, py = pts[-1]
+                ex = xe if dr else xs
+                dd = abs(ex - px)
+                if dd <= tol and dd < bd and _inside(E, px, py, ex, y):
+                    bd = dd
+                    best = c
+            if best >= 0:
+                used[best] = True
+                pts, dr = opn[best]
+                if dr:
+                    pts.append((xe, y)); pts.append((xs, y))
+                    nopn.append([pts, False])
+                else:
+                    pts.append((xs, y)); pts.append((xe, y))
+                    nopn.append([pts, True])
+            else:
+                nopn.append([[(xs, y), (xe, y)], True])
+        for c in range(len(opn)):
+            if not used[c]:
+                out.append(np.array(opn[c][0], dtype=np.float32))
+        opn = nopn
+    for c in opn:
+        out.append(np.array(c[0], dtype=np.float32))
     return out
 
 
-def order_strokes(strokes, join=2.5):
-    """কলম তোলা কমাতে: সবচেয়ে কাছের স্ট্রোক আগে; খুব কাছের হলে জোড়া লাগায়"""
-    n = len(strokes)
-    if n == 0:
-        return []
-    if n > 20000:
-        return strokes
-    S = np.array([s[0] for s in strokes], np.float32)
-    E = np.array([s[-1] for s in strokes], np.float32)
-    used = np.zeros(n, bool)
-    cur = np.array([0.0, 0.0], np.float32)
-    out = []
-    for _ in range(n):
-        d1 = ((S - cur) ** 2).sum(1)
-        d2 = ((E - cur) ** 2).sum(1)
-        d1[used] = np.inf
-        d2[used] = np.inf
+# ------------------------------------------------------------------ স্ট্রোক সাজানো ও জোড়া
+def order_and_link(items, allowed, maxjump=160.0):
+    """items: [(pts, kind)]। কাছের স্ট্রোক পরপর সাজায়; একই ধরনের দুই স্ট্রোকের মাঝের সংযোগ রেখা
+    পুরোটা আঁকার অংশের ভেতরে থাকলে জুড়ে এক স্ট্রোক করে (কলম তোলা-নামানো কমে)।
+    রিটার্ন: [(pts, kind)]"""
+    n = len(items)
+    if n <= 1 or n > 2500:
+        return items
+    strokes = [a for a, _ in items]
+    kinds = [k for _, k in items]
+    starts = np.array([s0[0] for s0 in strokes], dtype=np.float64)
+    ends = np.array([s0[-1] for s0 in strokes], dtype=np.float64)
+    alive = np.ones(n, dtype=bool)
+    alive[0] = False
+    groups = [([strokes[0]], kinds[0])]
+    tail = strokes[0][-1].astype(np.float64)
+    for _ in range(n - 1):
+        d1 = ((starts - tail) ** 2).sum(axis=1)
+        d2 = ((ends - tail) ** 2).sum(axis=1)
+        d1[~alive] = 1e18
+        d2[~alive] = 1e18
         i1 = int(d1.argmin())
         i2 = int(d2.argmin())
         if d1[i1] <= d2[i2]:
-            i, rev, dd = i1, False, d1[i1]
+            best, rev, bd = i1, False, d1[i1]
         else:
-            i, rev, dd = i2, True, d2[i2]
-        used[i] = True
-        s = strokes[i][::-1] if rev else strokes[i]
-        if out and dd <= join * join:
-            out[-1] = np.vstack([out[-1], s])
+            best, rev, bd = i2, True, d2[i2]
+        alive[best] = False
+        s0 = strokes[best][::-1] if rev else strokes[best]
+        dist = math.sqrt(float(bd))
+        if (kinds[best] == groups[-1][1] and dist <= maxjump and
+                (dist < 0.5 or _inside(allowed, tail[0], tail[1], float(s0[0][0]), float(s0[0][1])))):
+            groups[-1][0].append(s0)
         else:
-            out.append(s)
-        cur = out[-1][-1]
-    return out
+            groups.append(([s0], kinds[best]))
+        tail = s0[-1].astype(np.float64)
+    return [(np.vstack(g).astype(np.float32), k) for g, k in groups]
 
 
-def join_strokes(strokes, maxd):
-    out = []
-    for s in strokes:
-        if out:
-            d = np.hypot(*(out[-1][-1] - s[0]))
-            if d <= maxd:
-                out[-1] = np.vstack([out[-1], s])
-                continue
-        out.append(s)
-    return out
-
-
-def contour_strokes(mask, minlen=6, eps=0.8):
-    res = cv2.findContours(mask.astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
-    out = []
-    for c in res[-2]:
-        if len(c) < minlen:
-            continue
-        ap = cv2.approxPolyDP(c, eps, True).reshape(-1, 2).astype(np.float32)
-        if len(ap) < 2:
-            continue
-        out.append(np.vstack([ap, ap[:1]]))
-    return out
-
-
-def hatch(mask, angle, spacing, min_run=3, gap_merge=2):
-    """মাস্কের ভেতরে নির্দিষ্ট কোণে সমান্তরাল লাইন (সার্পেন্টাইন ক্রম)"""
-    h, w = mask.shape
-    th = math.radians(angle)
-    ux, uy = math.cos(th), math.sin(th)
-    nx, ny = -uy, ux
-    diag = int(math.hypot(w, h)) + 4
-    half = diag // 2
-    T = np.arange(-half, half + 1, dtype=np.float32)
-    UX = T * ux
-    UY = T * uy
-    cx, cy = w / 2.0, h / 2.0
+# ------------------------------------------------------------------ একটা অংশ (connected component)
+def component_strokes(sub, brush, mode, ratio, thin=True, clicks=None):
+    """sub: bool crop (শুধু এই অংশ)।
+    mode: 0 = আউটলাইন+ভরাট, 1 = শুধু আউটলাইন, 2 = শুধু রেখা ধরে, 3 = আউটলাইন + বাকেট-ফিলের ক্লিক পয়েন্ট
+    রিটার্ন: স্ট্রোকের তালিকা (crop-এর স্থানাঙ্কে). clicks তালিকা দিলে ফিল-ক্লিকের জায়গা তাতে যোগ হয়।"""
+    r = brush / 2.0
+    bucket = (mode == 3)
     strokes = []
-    k = 0
-    d = -half
-    spacing = max(1.0, float(spacing))
-    while d <= half:
-        xs = cx + d * nx + UX
-        ys = cy + d * ny + UY
-        xi = np.rint(xs).astype(np.int32)
-        yi = np.rint(ys).astype(np.int32)
-        inb = (xi >= 0) & (xi < w) & (yi >= 0) & (yi < h)
-        if inb.any():
-            v = np.zeros(len(T), bool)
-            v[inb] = mask[yi[inb], xi[inb]]
-            dv = np.diff(v.astype(np.int8), prepend=0, append=0)
-            st = np.flatnonzero(dv == 1)
-            en = np.flatnonzero(dv == -1) - 1
-            if len(st) > 1 and gap_merge > 0:
-                keep = (st[1:] - en[:-1] - 1) > gap_merge
-                st = st[np.concatenate([[True], keep])]
-                en = en[np.concatenate([keep, [True]])]
-            runs = [(a, b) for a, b in zip(st.tolist(), en.tolist()) if b - a + 1 >= min_run]
-            if k % 2:
-                runs = [(b, a) for a, b in reversed(runs)]
-            for a, b in runs:
-                strokes.append(np.array([[xs[a], ys[a]], [xs[b], ys[b]]], np.float32))
-            k += 1
-        d += spacing
-    return join_strokes(strokes, spacing * 1.6)
+    subu = np.pad(sub, 2).astype(np.uint8)       # চারপাশে ২px ফাঁকা
+    off = -2.0
+    H, W = subu.shape
 
-
-# ---------------------------------------------------------------- আকার ধরে আউটলাইন + সলিড ভরাট
-def closed_smooth(c, eps):
-    """কনট্যুর মসৃণ করে বদ্ধ লাইন বানায় (সিঁড়ি-ভাব কমে)"""
-    p = c.reshape(-1, 2).astype(np.float32)
-    if len(p) >= 8:
-        for _ in range(2):
-            p = (np.roll(p, 1, 0) + 2 * p + np.roll(p, -1, 0)) / 4.0
-    ap = cv2.approxPolyDP(p.reshape(-1, 1, 2), eps, True).reshape(-1, 2).astype(np.float32)
-    if len(ap) < 2:
-        return None
-    return np.vstack([ap, ap[:1]])
-
-
-def _inside(pm, a, b):
-    d = float(np.hypot(b[0] - a[0], b[1] - a[1]))
-    n = int(d) + 2
-    xs = np.rint(np.linspace(a[0], b[0], n)).astype(np.int32)
-    ys = np.rint(np.linspace(a[1], b[1], n)).astype(np.int32)
-    h, w = pm.shape
-    if xs.min() < 0 or ys.min() < 0 or xs.max() >= w or ys.max() >= h:
-        return False
-    return bool(pm[ys, xs].all())
-
-
-def snake_fill(reg, step):
-    """আকারের ভেতরে সারি-সারি লাইন; পাশের সারির সাথে কেবল আকারের ভেতর দিয়েই জোড়া লাগে"""
-    h, w = reg.shape
-    pm = cv2.dilate(reg.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
-    maxd = step * 3.0 + 3.0
-    out = []
-    cur = None
-    k = 0
-    for y in range(0, h, max(1, int(step))):
-        row = reg[y].astype(np.int8)
-        dv = np.diff(row, prepend=0, append=0)
-        st = np.flatnonzero(dv == 1)
-        en = np.flatnonzero(dv == -1) - 1
-        runs = [(int(a), int(b)) for a, b in zip(st, en) if b - a >= 1]
-        if k % 2:
-            runs = [(b, a) for a, b in reversed(runs)]
-        for a, b in runs:
-            p0 = (float(a), float(y))
-            p1 = (float(b), float(y))
-            if cur is not None and np.hypot(p0[0] - cur[-1][0], p0[1] - cur[-1][1]) <= maxd \
-                    and _inside(pm, cur[-1], p0):
-                cur.append(p0)
-                cur.append(p1)
-            else:
-                if cur is not None:
-                    out.append(np.array(cur, np.float32))
-                cur = [p0, p1]
-        k += 1
-    if cur is not None:
-        out.append(np.array(cur, np.float32))
-    return out
-
-
-def groups_from_mask(mu, k, brush, fill, minarea, outline=True):
-    """মাস্ক -> আকারভিত্তিক গ্রুপ। প্রতি গ্রুপ = একটা আকারের সব স্ট্রোক (বাইরের সীমা, ভেতরের ফাঁকের সীমা, ভরাট)।
-    স্ট্রোকগুলো mu-র পিক্সেল স্পেসে (k গুণ বড়) থাকে।"""
-    mu = remove_small(mu, max(4, int(minarea)))
-    res = cv2.findContours(mu.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
-    contours, hier = res[-2], res[-1]
-    if hier is None:
-        return []
-    hier = hier[0]
-    step = max(1, int(brush) - 1) * k
-    eps = 0.35 * k
-    groups = []
-    for i, c in enumerate(contours):
-        if hier[i][3] != -1:
-            continue
-        cons = [c]
-        j = hier[i][2]
-        while j != -1:
-            cons.append(contours[j])
-            j = hier[j][0]
-        strokes = []
-        if outline or not fill:
-            for cc in cons:
-                s = closed_smooth(cc, eps)
-                if s is not None:
-                    strokes.append(s)
-        if fill:
-            x, y, w, h = cv2.boundingRect(c)
-            reg = np.zeros((h, w), np.uint8)
-            off = np.array([x, y], np.int32)
-            cv2.drawContours(reg, [c - off], -1, 255, -1)
-            holes = [hh - off for hh in cons[1:]]
-            if holes:
-                cv2.drawContours(reg, holes, -1, 0, -1)
-            for s in snake_fill(reg > 0, step):
-                strokes.append(s + off.astype(np.float32))
-        if strokes:
-            groups.append(strokes)
-    return groups
-
-
-def _rotate_closed(s, cur):
-    if len(s) < 4 or np.hypot(*(s[0] - s[-1])) > 1e-3:
-        return s
-    pts = s[:-1]
-    i = int(((pts - cur) ** 2).sum(1).argmin())
-    return np.vstack([pts[i:], pts[:i + 1]])
-
-
-def order_groups(groups):
-    """৩ডি-প্রিন্টারের মতো: একটা আকার শেষ করে তারপর সবচেয়ে কাছের পরের আকার"""
-    n = len(groups)
-    if n == 0:
-        return []
-    firsts = [g[0] for g in groups]
-    exact = n <= 1500
-    used = [False] * n
-    cur = np.array([0.0, 0.0], np.float32)
-    out = []
-    for _ in range(n):
-        best, bd = -1, None
-        for i in range(n):
-            if used[i]:
-                continue
-            f = firsts[i]
-            d = float(((f - cur) ** 2).sum(1).min()) if exact else float(((f[0] - cur) ** 2).sum())
-            if bd is None or d < bd:
-                best, bd = i, d
-        used[best] = True
-        g = groups[best]
-        g[0] = _rotate_closed(g[0], cur)
-        out.extend(g)
-        cur = g[-1][-1]
-    return out
-
-
-# ---------------------------------------------------------------- মোড অনুযায়ী মাস্ক
-def ink_mask(gray, thr, invert):
-    g = cv2.GaussianBlur(gray, (0, 0), 0.8)
-    if invert:
-        g = 255 - g
-    if thr <= 0:
-        t, _ = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        thr = int(t)
-    return g < thr
-
-
-def sketch_strokes(gray, edge_pct, minlen):
-    g = cv2.GaussianBlur(gray, (0, 0), 1.2)
-    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
-    mag = np.abs(gx) + np.abs(gy)
-    # Canny নন-ম্যাক্স সাপ্রেশনে কমে যায়, তাই শতাংশ ৩ গুণ ধরা হয়েছে
-    hi = float(np.percentile(mag, max(50.0, 100.0 - edge_pct * 3.0)))
-    hi = max(hi, 15.0)
-    edges = cv2.Canny(g, hi * 0.5, hi) > 0
-    edges = thin(edges)
-    chains = trace_chains(edges, max(2, minlen))
-    return order_strokes(simplify(chains), 2.5)
-
-
-SHADE_DEFS = [(205, 45), (150, 135), (100, 0), (55, 90)]   # (গাঢ়তার সীমা, কোণ)
-
-
-def build(img, aw, ah, p, progress=None):
-    """img: PIL RGB; aw, ah: আঁকার এলাকার মাপ (স্ক্রিন পিক্সেল)"""
-    def say(m):
-        if progress:
-            progress(m)
-
-    iw, ih = img.size
-    fw, fh, _ = fit_size(iw, ih, aw, ah)
-    ps = max(0.1, min(1.0, p.detail / 100.0))
-    pw, ph = max(16, int(fw * ps)), max(16, int(fh * ps))
-    cap = 1800
-    if max(pw, ph) > cap:
-        f = cap / float(max(pw, ph))
-        pw, ph = max(16, int(pw * f)), max(16, int(ph * f))
-    small = img.resize((pw, ph), Image.LANCZOS)
-    arr = np.asarray(small)
-    gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
-    sx, sy = fw / float(pw), fh / float(ph)
-    gap = max(2, int(p.gap))
-    minlen = max(2, int(p.minlen))
-    layers = []
-
-    say("প্রসেস হচ্ছে…")
-    if p.mode == "sketch":
-        layers.append(Layer((0, 0, 0), sketch_strokes(gray, p.edge, minlen)))
-
-    elif p.mode == "lineart":
-        m = ink_mask(gray, p.thr, p.invert)
-        m = remove_small(m, max(3, minlen // 2))
-        sk = thin(m)
-        chains = trace_chains(sk, max(2, minlen))
-        layers.append(Layer((0, 0, 0), order_strokes(simplify(chains), 2.5)))
-
-    elif p.mode in ("outline", "fill"):
-        g = cv2.GaussianBlur(gray, (0, 0), 0.8)
-        if p.invert:
-            g = 255 - g
-        thr = int(p.thr)
-        if thr <= 0:
-            t, _ = cv2.threshold(g, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            thr = int(t)
-        big = max(g.shape)
-        k = 3 if big <= 700 else (2 if big <= 1300 else 1)
-        gu = cv2.resize(g, None, fx=k, fy=k, interpolation=cv2.INTER_CUBIC) if k > 1 else g
-        groups = groups_from_mask(gu < thr, k, p.brush, p.mode == "fill", max(4, minlen * minlen // 2) * k * k)
-        strokes = [(s_ + 0.5) / k - 0.5 for s_ in order_groups(groups)]
-        layers.append(Layer((0, 0, 0), strokes))
-
-    elif p.mode == "shade":
-        g = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
-        g = cv2.GaussianBlur(g, (0, 0), 1.0)
-        if p.invert:
-            g = 255 - g
-        strokes = []
-        for lv in range(max(1, min(4, p.levels))):
-            thr, ang = SHADE_DEFS[lv]
-            m = (g < thr).astype(np.uint8) * 255
-            m = cv2.medianBlur(m, 5) > 0
-            strokes += hatch(m, ang, gap, min_run=4, gap_merge=2)
-        layers.append(Layer((0, 0, 0), strokes))
-
-    elif p.mode == "color":
-        q = small.quantize(colors=max(2, min(16, p.colors)))
-        pal = q.getpalette() or []
-        labels = np.asarray(q)
-        cols = []
-        for i in range(max(2, min(16, p.colors))):
-            if 3 * i + 2 >= len(pal):
-                break
-            rgb = tuple(int(v) for v in pal[3 * i:3 * i + 3])
-            cols.append((i, rgb))
-        # হালকা রঙ আগে, গাঢ় পরে
-        cols.sort(key=lambda t: -(0.299 * t[1][0] + 0.587 * t[1][1] + 0.114 * t[1][2]))
-        for i, rgb in cols:
-            lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
-            if p.skip_white and lum >= 232:
-                continue
-            m = labels == i
-            groups = groups_from_mask(m, 1, p.brush, True, max(6, minlen), outline=p.outline)
-            strokes = order_groups(groups)
-            if strokes:
-                layers.append(Layer(rgb, strokes, ask=p.ask_color))
+    if mode == 2:
+        E = np.zeros((H, W), dtype=bool)
+        R = subu.astype(bool)
     else:
-        raise ValueError("অজানা মোড: %s" % p.mode)
+        d = cv2.distanceTransform(subu, cv2.DIST_L2, 5)
+        E = d >= (r + 0.5)
+        if E.any():
+            inv = (~E).astype(np.uint8)
+            dc = cv2.distanceTransform(inv, cv2.DIST_L2, 5)
+            cover = dc <= (r + 0.5)
+        else:
+            cover = np.zeros((H, W), dtype=bool)
+        R = subu.astype(bool) & ~cover
 
-    # ফিট-স্পেসে স্কেল
-    sc = np.array([sx, sy], np.float32)
-    for L in layers:
-        L.strokes = [np.clip((s + 0.5) * sc - 0.5, 0, [fw - 1, fh - 1]).astype(np.float32) for s in L.strokes]
-    pw_ = max(1, int(round(p.brush * min(sx, sy)))) if p.mode in ("outline", "fill", "color") else 1
-    prev = render_preview(layers, fw, fh, pw_)
-    return Result(layers, fw, fh, prev)
+    # ১) আউটলাইন: E-র সীমানা বরাবর বন্ধ লাইন (শুরু-শেষ একটু মিলিয়ে)
+    if E.any():
+        cnts, _ = cv2.findContours(E.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        cl = []
+        for c in cnts:
+            p = c.reshape(-1, 2).astype(np.float32)
+            if len(p) < 3:
+                cl.append(p[:1] if len(p) else p)
+                continue
+            p = simplify(p, 0.7, True)
+            if len(p) >= 3:
+                p = np.vstack([p, p[:1], p[1:3]])      # বন্ধ করা + ওভারল্যাপ
+            else:
+                p = np.vstack([p, p[:1]])
+            cl.append(p)
+        cl = [c for c in cl if len(c) >= 1]
+        cl.sort(key=lambda c: -len(c))
+        strokes.extend([(c, 'line') for c in cl])
+        # ২) ভরাট (শুধু মোড ০) — ঘন কালির সারি, এগুলো দ্রুত আঁকা যায়
+        if mode == 0:
+            s = max(1.0, brush * ratio)
+            strokes.extend([(c, 'fill') for c in fill_rows(E, s)])
+        # বাকেট: ভেতরের ফাঁকা অংশের মাঝখানে ক্লিক
+        if bucket and clicks is not None:
+            dE = cv2.distanceTransform(E.astype(np.uint8), cv2.DIST_L2, 5)
+            I = (dE >= (r + 1.5)).astype(np.uint8)
+            nI, labI, stI, _ = cv2.connectedComponentsWithStats(I, connectivity=8)
+            for k in range(1, nI):
+                x, y, bw, bh, area = [int(v) for v in stI[k]]
+                if area < 4:
+                    continue
+                crop = dE[y:y + bh, x:x + bw] * (labI[y:y + bh, x:x + bw] == k)
+                j = int(np.argmax(crop))
+                yy, xx = divmod(j, bw)
+                clicks.append((float(x + xx + off), float(y + yy + off)))
+
+    # ৩) সরু অংশ: একটানা মাঝের রেখা
+    if thin and R.any():
+        Ru = R.astype(np.uint8)
+        nR, labR = cv2.connectedComponents(Ru, connectivity=8)
+        attached = set()
+        if E.any():
+            near = cv2.dilate(E.astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+            attached = set(np.unique(labR[near & R]).tolist())
+        sk = thin_zs(R)
+        chs = trace_skeleton(sk)
+        minlen = max(2.0, 0.5 * brush)
+        for ch in chs:
+            lab = int(labR[int(ch[0][1]), int(ch[0][0])])
+            ln = chain_len(ch)
+            if mode == 2:
+                strokes.append((simplify(ch, 0.7, False) if len(ch) >= 3 else ch, 'line'))
+                continue
+            if ln >= minlen:
+                strokes.append((simplify(ch, 0.7, False), 'line'))
+            elif lab not in attached:
+                c = ch.mean(axis=0, keepdims=True) if len(ch) else ch
+                strokes.append((c.astype(np.float32), 'line'))      # ছোট ফোঁটা
+
+    # ৪) সাজানো ও জোড়া: মাউস শুধু আঁকার অংশের ভেতর দিয়েই যায়
+    allowed = E | R
+    strokes = order_and_link(strokes, allowed)
+    return [(s0 + np.array([off, off], dtype=np.float32), k) for s0, k in strokes]
 
 
-def render_preview(layers, fw, fh, width=1):
-    im = Image.new("RGB", (fw, fh), (255, 255, 255))
-    d = ImageDraw.Draw(im)
-    for L in layers:
-        for s in L.strokes:
-            pts = [(float(x), float(y)) for x, y in s]
-            if len(pts) == 1:
-                pts = pts * 2
-            d.line(pts, fill=L.color, width=width)
-    return im
+# ------------------------------------------------------------------ পুরো স্তর
+def split_long(pts, maxlen):
+    if len(pts) < 2:
+        return [pts]
+    out = []
+    cur = [pts[0]]
+    acc = 0.0
+    for i in range(1, len(pts)):
+        p0 = cur[-1]
+        p1 = pts[i]
+        seg = float(np.hypot(*(p1 - p0)))
+        while acc + seg > maxlen and seg > 1e-6:
+            t = (maxlen - acc) / seg
+            m = p0 + (p1 - p0) * t
+            cur.append(m)
+            out.append(np.array(cur, dtype=np.float32))
+            cur = [m]
+            p0 = m
+            seg = float(np.hypot(*(p1 - p0)))
+            acc = 0.0
+        cur.append(p1)
+        acc += seg
+    if len(cur) >= 2:
+        out.append(np.array(cur, dtype=np.float32))
+    return out
+
+
+def layer_strokes(mask, brush, mode=0, ratio=0.6, maxlen=1200.0, thin=True, clicks_out=None):
+    """একটা স্তরের সব স্ট্রোক, অংশ ধরে ধরে সাজানো। রিটার্ন: [ (comp_id, pts) ]
+    mode ৩ হলে clicks_out তালিকায় বাকেট-ফিলের ক্লিক জায়গা (পুরো ছবির স্থানাঙ্কে) জমা হয়"""
+    h, w = mask.shape
+    u = mask.astype(np.uint8)
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(u, connectivity=8)
+    comps = []
+    pad = int(math.ceil(brush / 2.0)) + 3
+    for c in range(1, n):
+        x, y, bw, bh, area = [int(v) for v in stats[c]]
+        x0 = max(0, x - pad); y0 = max(0, y - pad)
+        x1 = min(w, x + bw + pad); y1 = min(h, y + bh + pad)
+        sub = lab[y0:y1, x0:x1] == c
+        ck = [] if clicks_out is not None else None
+        st = component_strokes(sub, brush, mode, ratio, thin, ck)
+        if not st and not ck:
+            continue
+        sh = np.array([x0, y0], dtype=np.float32)
+        st = [(s0 + sh, k) for s0, k in st]
+        ck = [(px + x0, py + y0) for (px, py) in (ck or [])]
+        comps.append((c, st, ck))
+    # অংশগুলো কাছাকাছি-আগে ক্রমে (ঠোঁট -> নাক -> চোখ...)
+    order = []
+    cx, cy = 0.0, 0.0
+    rem = list(range(len(comps)))
+    while rem:
+        best = None
+        bd = 1e18
+        for i in rem:
+            st_i = comps[i][1]
+            if st_i:
+                s0 = st_i[0][0][0]
+            else:
+                s0 = comps[i][2][0]
+            d = (s0[0] - cx) ** 2 + (s0[1] - cy) ** 2
+            if d < bd:
+                bd = d
+                best = i
+        rem.remove(best)
+        order.append(best)
+        st_b = comps[best][1]
+        if st_b:
+            cx, cy = float(st_b[-1][0][-1][0]), float(st_b[-1][0][-1][1])
+    res = []
+    for oi, i in enumerate(order):
+        c, st, ck = comps[i]
+        for s0, k in st:
+            for piece in split_long(s0, maxlen):
+                res.append((oi, piece, k))
+        if clicks_out is not None:
+            clicks_out.extend(ck)
+    return res
+
+
+def layer_strokes_two(mask, b1, b2, ratio=0.6, maxlen=600.0):
+    """দুই ধাপ: বড় তুলিতে ভেতরটা দ্রুত ভরাট, তারপর ছোট তুলিতে কিনারা ও সরু ডিটেইল।
+    রিটার্ন: (ধাপ১ স্ট্রোক, ধাপ২ স্ট্রোক)"""
+    u = mask.astype(np.uint8)
+    r1 = b1 / 2.0
+    d = cv2.distanceTransform(u, cv2.DIST_L2, 5)
+    E1 = d >= (r1 + 0.5)
+    if not E1.any():
+        return [], layer_strokes(mask, b2, 0, ratio, maxlen)
+    st1 = layer_strokes(mask, b1, 0, ratio, maxlen, thin=False)
+    inv = (~E1).astype(np.uint8)
+    dc = cv2.distanceTransform(inv, cv2.DIST_L2, 5)
+    cover1 = dc <= (r1 + 0.5 - 1.5)        # ১.৫px মিলিয়ে রাখি, যাতে মাঝে ফাঁক না থাকে
+    R1 = mask & ~cover1
+    st2 = layer_strokes(R1, b2, 0, ratio, maxlen)
+    return st1, st2
+
+
+# ------------------------------------------------------------------ সময় ও প্রিভিউ
+def stroke_len(p):
+    if len(p) < 2:
+        return 0.0
+    d = np.diff(p, axis=0)
+    return float(np.sqrt((d ** 2).sum(axis=1)).sum())
+
+
+def unpack(item):
+    """(comp, pts) বা (comp, pts, kind) -> (comp, pts, kind)"""
+    if len(item) >= 3:
+        return item[0], item[1], item[2]
+    return item[0], item[1], 'line'
+
+
+def estimate_seconds(strokes, step_px, delay_ms, hold_ms, off_ms=0.0, fill_step=None):
+    """মোটামুটি সময় (সেকেন্ড)। প্রতি স্ট্রোকে ৩টা বিরতি (হোল্ড) + কলম-বন্ধ অপেক্ষা ধরা হয়"""
+    total_ms = 0.0
+    for item in strokes:
+        _, p, kind = unpack(item)
+        stp = float(fill_step) if (kind == 'fill' and fill_step) else float(step_px)
+        ln = stroke_len(p)
+        moves = max(1.0, ln / stp)
+        total_ms += moves * (delay_ms + 0.15) + 3.0 * hold_ms + off_ms + 4.0
+    return total_ms / 1000.0
+
+
+def estimate_clicks(n, hold_ms, off_ms=0.0):
+    return n * (3.0 * hold_ms + off_ms + 20.0) / 1000.0
+
+
+def simulate(strokes, w, h, brush):
+    """পরীক্ষা/প্রিভিউ: তুলির দাগ আসলে কেমন পড়বে (uint8 0/255)"""
+    can = np.zeros((h, w), dtype=np.uint8)
+    t = max(1, int(round(brush)))
+    for item in strokes:
+        p = item[1]
+        pts = np.rint(p).astype(np.int32).reshape(-1, 1, 2)
+        if len(pts) == 1:
+            cv2.circle(can, (int(pts[0, 0, 0]), int(pts[0, 0, 1])), t // 2, 255, -1)
+        else:
+            cv2.polylines(can, [pts], False, 255, thickness=t, lineType=cv2.LINE_8)
+    return can
+
+
+# ------------------------------------------------------------------ স্ক্রিন দেখে যাচাই
+def ink_on_screen(img_bgr, ink_bgr, bg_bgr):
+    """স্ক্রিন ক্যাপচারে কোথায় কালি পড়েছে (bool)"""
+    pix = img_bgr.astype(np.int16)
+    dI = np.abs(pix - np.array(ink_bgr, dtype=np.int16)).max(axis=2)
+    D = max(abs(int(a) - int(b)) for a, b in zip(ink_bgr, bg_bgr))
+    thr = max(35, int(0.5 * D))
+    return dI < thr
+
+
+def find_missing(mask, inked, ignore=None, tol=2, min_area=14):
+    """যেখানে কালি পড়ার কথা কিন্তু পড়েনি (ফাঁকা) — ১-২px কিনারার ফারাক ধরা হয় না"""
+    k = np.ones((2 * tol + 1, 2 * tol + 1), np.uint8)
+    near = cv2.dilate(inked.astype(np.uint8), k).astype(bool)
+    miss = mask & ~near
+    if ignore is not None:
+        miss &= ~ignore
+    miss = cv2.morphologyEx(miss.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).astype(bool)
+    return remove_small(miss, min_area)
+
+
+def find_overflow(mask, inked, tol=4):
+    """যেখানে কালি পড়ার কথা না (লিক/বাড়তি দাগ)"""
+    k = np.ones((2 * tol + 1, 2 * tol + 1), np.uint8)
+    allowed = cv2.dilate(mask.astype(np.uint8), k).astype(bool)
+    return inked & ~allowed
+
+
+def detect_canvas(bgr):
+    """স্ক্রিনশটে সবচেয়ে বড় সাদাটে আয়তক্ষেত্র (ক্যানভাস) খোঁজে। রিটার্ন (x, y, w, h) বা None"""
+    h, w = bgr.shape[:2]
+    scale = 0.5 if max(h, w) > 1200 else 1.0
+    im = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale != 1.0 else bgr
+    g = im.astype(np.int16)
+    mx = g.max(axis=2)
+    mn = g.min(axis=2)
+    p = float(np.percentile(mn, 97))                  # সবচেয়ে উজ্জ্বল অংশের মান (সাদা কাগজ)
+    light = ((mn > p * 0.88) & ((mx - mn) < (0.18 * p + 8))).astype(np.uint8)
+    light = cv2.morphologyEx(light, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    light = cv2.morphologyEx(light, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(light, connectivity=4)
+    ih, iw = light.shape
+    best = None
+    ba = 0
+    for i in range(1, n):
+        x, y, bw, bh, a = [int(v) for v in stats[i]]
+        if a < 0.05 * iw * ih:
+            continue
+        if a / float(bw * bh) < 0.6:
+            continue
+        if a > ba:
+            ba = a
+            best = (x, y, bw, bh)
+    if best is None:
+        return None
+    x, y, bw, bh = best
+    return (int(x / scale), int(y / scale), int(bw / scale), int(bh / scale))

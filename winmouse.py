@@ -1,157 +1,168 @@
 # -*- coding: utf-8 -*-
-"""winmouse.py — Windows-এ আসল মাউস/কিবোর্ড ইনপুট (SendInput)। অন্য সিস্টেমে টেস্টের জন্য ভুয়া ক্লাস।"""
+"""Windows-এ মাউস চালানো ও কী পড়া (ctypes; বাইরের কোনো লাইব্রেরি লাগে না)"""
+import os
 import sys
 import time
-import ctypes
 
-IS_WIN = sys.platform.startswith("win")
-VK_F8 = 0x77
-VK_ESC = 0x1B
+import numpy as np
+
+IS_WIN = sys.platform.startswith('win')
 
 if IS_WIN:
+    import ctypes
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+
+    MOUSEEVENTF_MOVE = 0x0001
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_ABSOLUTE = 0x8000
+    MOUSEEVENTF_VIRTUALDESK = 0x4000
 
     class MOUSEINPUT(ctypes.Structure):
-        _fields_ = [
-            ("dx", wintypes.LONG),
-            ("dy", wintypes.LONG),
-            ("mouseData", wintypes.DWORD),
-            ("dwFlags", wintypes.DWORD),
-            ("time", wintypes.DWORD),
-            ("dwExtraInfo", ctypes.c_size_t),
-        ]
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ctypes.c_size_t)]
 
     class _U(ctypes.Union):
         _fields_ = [("mi", MOUSEINPUT)]
 
     class INPUT(ctypes.Structure):
-        _anonymous_ = ("u",)
         _fields_ = [("type", wintypes.DWORD), ("u", _U)]
 
-    MOVE, LEFTDOWN, LEFTUP = 0x0001, 0x0002, 0x0004
-    VIRTUALDESK, ABSOLUTE = 0x4000, 0x8000
-
-
-def set_dpi_aware():
-    """Tk তৈরির আগে ডাকতে হবে — যাতে স্ক্রিন পিক্সেল = আসল পিক্সেল হয়"""
-    if not IS_WIN:
-        return
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
+    def make_dpi_aware():
         try:
-            user32.SetProcessDPIAware()
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+    def fine_timer(on=True):
+        try:
+            if on:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            else:
+                ctypes.windll.winmm.timeEndPeriod(1)
         except Exception:
             pass
 
+    def screen_size():
+        return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
-def virtual_screen():
-    """(x, y, w, h) — সব মনিটর মিলিয়ে"""
-    if not IS_WIN:
-        return (0, 0, 1920, 1080)
-    return (user32.GetSystemMetrics(76), user32.GetSystemMetrics(77),
-            user32.GetSystemMetrics(78), user32.GetSystemMetrics(79))
-
-
-class Mouse:
-    def __init__(self):
-        self.vx, self.vy, self.vw, self.vh = virtual_screen()
-        self._inp = INPUT()
-        self._inp.type = 0  # INPUT_MOUSE
-
-    def _send(self, flags, x=0, y=0):
-        mi = self._inp.mi
-        mi.dx = x
-        mi.dy = y
-        mi.mouseData = 0
-        mi.dwFlags = flags
-        mi.time = 0
-        mi.dwExtraInfo = 0
-        user32.SendInput(1, ctypes.byref(self._inp), ctypes.sizeof(INPUT))
-
-    def move(self, x, y):
-        nx = int(((x - self.vx) + 0.5) * 65535.0 / self.vw)
-        ny = int(((y - self.vy) + 0.5) * 65535.0 / self.vh)
-        self._send(MOVE | ABSOLUTE | VIRTUALDESK, nx, ny)
-
-    def down(self):
-        self._send(LEFTDOWN)
-
-    def up(self):
-        self._send(LEFTUP)
-
-
-class Keys:
-    def pressed(self, vk):
-        return bool(user32.GetAsyncKeyState(vk) & 0x8000)
-
-
-class FakeMouse:
-    def __init__(self):
-        self.events = []
-
-    def move(self, x, y):
-        self.events.append(("m", x, y))
-
-    def down(self):
-        self.events.append(("d",))
-
-    def up(self):
-        self.events.append(("u",))
-
-
-class FakeKeys:
-    def __init__(self):
-        self.state = {}
-
-    def pressed(self, vk):
-        return self.state.get(vk, False)
-
-
-def get_mouse():
-    return Mouse() if IS_WIN else FakeMouse()
-
-
-def get_keys():
-    return Keys() if IS_WIN else FakeKeys()
-
-
-def time_begin_period():
-    if IS_WIN:
+    def grab_region(x, y, w, h):
         try:
-            ctypes.windll.winmm.timeBeginPeriod(1)
+            from PIL import ImageGrab
+            im = ImageGrab.grab(bbox=(int(x), int(y), int(x + w), int(y + h)))
+            return np.asarray(im.convert('RGB'))[:, :, ::-1].copy()
         except Exception:
-            pass
+            return None
 
+    def grab_screen():
+        sw_, sh_ = screen_size()
+        return grab_region(0, 0, sw_, sh_)
 
-def time_end_period():
-    if IS_WIN:
-        try:
-            ctypes.windll.winmm.timeEndPeriod(1)
-        except Exception:
-            pass
+    _VK = {'F8': 0x77, 'ESC': 0x1B}
 
+    class Keys:
+        def __init__(self):
+            self._prev = {}
 
-def beep(freq=800, ms=80):
-    if not IS_WIN:
-        return
-    try:
-        import winsound
-        winsound.Beep(int(freq), int(ms))
-    except Exception:
+        def pressed(self, name):
+            return bool(user32.GetAsyncKeyState(_VK[name]) & 0x8000)
+
+        def edge(self, name):
+            now = self.pressed(name)
+            was = self._prev.get(name, False)
+            self._prev[name] = now
+            return now and not was
+
+        def tap(self, ch):
+            """একটা অক্ষর কী চাপে (স্ক্যানকোড সহ — গেমেও কাজ করে)"""
+            vk = ord(ch.upper())
+            scan = user32.MapVirtualKeyW(vk, 0)
+            user32.keybd_event(vk, scan, 0x0008, 0)             # KEYEVENTF_SCANCODE
+            time.sleep(0.05)
+            user32.keybd_event(vk, scan, 0x0008 | 0x0002, 0)    # + KEYUP
+
+    class Mouse:
+        """mode: 'cursor' = SetCursorPos (ঠিক পিক্সেল), 'input' = SendInput absolute"""
+
+        def __init__(self, mode='cursor'):
+            self.mode = mode
+            self.pid = os.getpid()
+            self._vx = user32.GetSystemMetrics(76)
+            self._vy = user32.GetSystemMetrics(77)
+            self._vw = max(2, user32.GetSystemMetrics(78))
+            self._vh = max(2, user32.GetSystemMetrics(79))
+            self._down = False
+
+        def _send(self, flags, dx=0, dy=0):
+            inp = INPUT()
+            inp.type = 0
+            inp.u.mi = MOUSEINPUT(dx, dy, 0, flags, 0, 0)
+            user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
+
+        def move(self, x, y):
+            if self.mode == 'input':
+                nx = int((x - self._vx) * 65535 / (self._vw - 1))
+                ny = int((y - self._vy) * 65535 / (self._vh - 1))
+                self._send(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)
+            else:
+                user32.SetCursorPos(int(x), int(y))
+
+        def down(self):
+            self._send(MOUSEEVENTF_LEFTDOWN)
+            self._down = True
+
+        def up(self):
+            if self._down:
+                self._send(MOUSEEVENTF_LEFTUP)
+                self._down = False
+
+        def foreground(self):
+            return int(user32.GetForegroundWindow() or 0)
+
+        def grab(self, x, y, w, h):
+            """স্ক্রিনের একটা অংশের ছবি (BGR numpy) — Pillow লাগে"""
+            return grab_region(x, y, w, h)
+
+        def is_own(self, hwnd):
+            try:
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                return pid.value == self.pid
+            except Exception:
+                return False
+else:
+    def grab_region(x, y, w, h):
+        return None
+
+    def grab_screen():
+        return None
+
+    def make_dpi_aware():
         pass
 
-
-def click_through(widget):
-    """টপলেভেল উইন্ডো যেন মাউস ক্লিক আটকায় না (শুধু দেখা যায়)"""
-    if not IS_WIN:
-        return
-    try:
-        widget.update_idletasks()
-        hwnd = user32.GetParent(widget.winfo_id()) or widget.winfo_id()
-        style = user32.GetWindowLongW(hwnd, -20)
-        user32.SetWindowLongW(hwnd, -20, style | 0x80000 | 0x20 | 0x80)
-    except Exception:
+    def fine_timer(on=True):
         pass
+
+    def screen_size():
+        return 1920, 1080
+
+    class Keys:
+        def pressed(self, name):
+            return False
+
+        def edge(self, name):
+            return False
+
+        def tap(self, ch):
+            pass
+
+    class Mouse:
+        def __init__(self, mode='cursor'):
+            raise RuntimeError("এই প্রোগ্রাম এখন শুধু Windows-এ মাউস চালাতে পারে")

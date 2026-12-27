@@ -328,12 +328,19 @@ def component_strokes(sub, brush, mode, ratio, thin=True, clicks=None):
     off = -2.0
     H, W = subu.shape
 
-    if mode == 2:
+    line_like = False
+    if mode != 2:
+        dmax = float(cv2.distanceTransform(subu, cv2.DIST_L2, 5).max())
+        # পুরো অংশটাই তুলির প্রায় সমান সরু (লাইন আর্টের লাইন) -> একটানা মাঝের রেখা, ভাঙা দাগ নয়
+        line_like = (2.0 * dmax) <= (1.7 * brush + 1.0)
+    if mode == 2 or line_like:
         E = np.zeros((H, W), dtype=bool)
         R = subu.astype(bool)
     else:
         d = cv2.distanceTransform(subu, cv2.DIST_L2, 5)
         E = d >= (r + 0.5)
+        if E.any():
+            E = remove_small(E, int(max(4, 0.8 * brush * brush)))     # ছোট ছোট আউটলাইন-লুপ বাদ
         if E.any():
             inv = (~E).astype(np.uint8)
             dc = cv2.distanceTransform(inv, cv2.DIST_L2, 5)
@@ -392,14 +399,14 @@ def component_strokes(sub, brush, mode, ratio, thin=True, clicks=None):
         for ch in chs:
             lab = int(labR[int(ch[0][1]), int(ch[0][0])])
             ln = chain_len(ch)
-            if mode == 2:
-                strokes.append((simplify(ch, 0.7, False) if len(ch) >= 3 else ch, 'line'))
+            if mode == 2 or line_like:
+                strokes.append((simplify(ch, 0.7, False) if len(ch) >= 3 else ch, 'thin'))
                 continue
             if ln >= minlen:
-                strokes.append((simplify(ch, 0.7, False), 'line'))
+                strokes.append((simplify(ch, 0.7, False), 'thin'))
             elif lab not in attached:
                 c = ch.mean(axis=0, keepdims=True) if len(ch) else ch
-                strokes.append((c.astype(np.float32), 'line'))      # ছোট ফোঁটা
+                strokes.append((c.astype(np.float32), 'thin'))      # ছোট ফোঁটা
 
     # ৪) সাজানো ও জোড়া: মাউস শুধু আঁকার অংশের ভেতর দিয়েই যায়
     allowed = E | R
@@ -521,15 +528,21 @@ def unpack(item):
     return item[0], item[1], 'line'
 
 
-def estimate_seconds(strokes, step_px, delay_ms, hold_ms, off_ms=0.0, fill_step=None):
-    """মোটামুটি সময় (সেকেন্ড)। প্রতি স্ট্রোকে ৩টা বিরতি (হোল্ড) + কলম-বন্ধ অপেক্ষা ধরা হয়"""
+def estimate_seconds(strokes, step_px, delay_ms, hold_ms, off_ms=0.0, fill_step=None,
+                     travel_step=None, travel_delay_ms=0.0, settle_ms=0.0):
+    """মোটামুটি সময় (সেকেন্ড)। প্রতি স্ট্রোকে বিরতি + কলম-বন্ধ অপেক্ষা + ধীর যাত্রার সময় ধরা হয়"""
     total_ms = 0.0
+    prev = None
     for item in strokes:
         _, p, kind = unpack(item)
         stp = float(fill_step) if (kind == 'fill' and fill_step) else float(step_px)
         ln = stroke_len(p)
         moves = max(1.0, ln / stp)
-        total_ms += moves * (delay_ms + 0.15) + 3.0 * hold_ms + off_ms + 4.0
+        total_ms += moves * (delay_ms + 0.15) + 2.0 * hold_ms + max(hold_ms, settle_ms) + off_ms + 4.0
+        if travel_step and prev is not None:
+            d = float(np.hypot(p[0][0] - prev[0], p[0][1] - prev[1]))
+            total_ms += (d / float(travel_step)) * (travel_delay_ms + 0.15)
+        prev = p[-1]
     return total_ms / 1000.0
 
 
@@ -608,3 +621,23 @@ def detect_canvas(bgr):
         return None
     x, y, bw, bh = best
     return (int(x / scale), int(y / scale), int(bw / scale), int(bh / scale))
+
+
+def suggest_brush(mask):
+    """ছবির লাইন/দাগের সাধারণ মোটা (px) অনুমান — তুলির সাইজ ঠিক করতে সাহায্য করে"""
+    if not mask.any():
+        return 3
+    ys, xs = np.nonzero(mask)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    sub = np.pad(mask[y0:y1, x0:x1], 2).astype(np.uint8)
+    d = cv2.distanceTransform(sub, cv2.DIST_L2, 5)
+    if sub.size > 900 * 900:
+        k = max(1, int(sub.shape[0] / 900))
+        small = sub[::k, ::k]
+        d = cv2.distanceTransform(small, cv2.DIST_L2, 5) * k
+        sub = small
+    sk = thin_zs(sub.astype(bool))
+    vals = 2.0 * d[sk]
+    if len(vals) == 0:
+        return 3
+    return int(max(1, min(30, round(float(np.percentile(vals, 40))))))

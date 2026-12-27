@@ -53,6 +53,11 @@ class Painter:
         self.fg_pause = bool(cfg.get('fg_pause', True))
         self.hotkeys = bool(cfg.get('hotkeys', False))
         self.fill_pause = bool(cfg.get('fill_pause', True))
+        self.travel_mode = cfg.get('travel', 'slow')          # slow = ছোট ধীর ধাপে যাত্রা, jump = এক লাফে
+        self.travel_step = max(1.0, float(cfg.get('travel_step', 6)))
+        self.travel_delay = max(0.0, float(cfg.get('travel_delay_ms', 14.0))) / 1000.0
+        self.settle = max(0.0, float(cfg.get('settle_ms', 700.0))) / 1000.0
+        self.slider = cfg.get('slider')                        # {'x1','x2','y','p1','p2'} বা None
         self.verify_on = bool(cfg.get('verify', False))
         self.verify_passes = int(cfg.get('verify_passes', 2))
         self.ratio = float(cfg.get('ratio', 0.6))
@@ -69,6 +74,7 @@ class Painter:
         for st in stages:
             self.total_ms += self._stage_ms(st)
         self.done_ms = 0.0
+        self._prev_end = None
 
     # ---- বাইরে থেকে নিয়ন্ত্রণ
     def pause(self):
@@ -85,10 +91,11 @@ class Painter:
         _, p, kind = engine.unpack(item)
         stp = self.fill_step if kind == 'fill' else self.step
         moves = max(1.0, engine.stroke_len(p) / stp)
-        return moves * (self.delay * 1000.0 + 0.15) + 3.0 * self.hold * 1000.0 + self.off * 1000.0 + 4.0
+        return (moves * (self.delay * 1000.0 + 0.15) + 1000.0 * (max(self.hold, self.settle) + 1.6 * self.hold)
+                + self.off * 1000.0 + 4.0)
 
     def _click_ms(self):
-        return 3.0 * self.hold * 1000.0 + self.off * 1000.0 + 20.0
+        return 1000.0 * (max(self.hold, self.settle) + 1.5 * self.hold) + self.off * 1000.0 + 20.0
 
     def _stage_ms(self, st):
         if st.get('kind') == 'click':
@@ -137,14 +144,32 @@ class Painter:
             self.mouse.move(xi, yi)
             self._last = (xi, yi)
 
+    def _travel(self, x1, y1):
+        """কলম তোলা অবস্থায় এক জায়গা থেকে অন্য জায়গায় যাওয়া — ছোট ও ধীর ধাপে (হুট করে লাফ নয়)"""
+        cur = self._last
+        if cur is None or self.travel_mode == 'jump':
+            self._move(x1, y1)
+            return
+        x0, y0 = cur
+        dist = math.hypot(x1 - x0, y1 - y0)
+        k = max(1, int(math.ceil(dist / self.travel_step)))
+        for j in range(1, k + 1):
+            t = j / float(k)
+            self._move(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
+            precise_sleep(self.travel_delay)
+            if j % 25 == 0:
+                self._poll_keys()
+                if self.stopped:
+                    return
+
     def draw_stroke(self, pts, kind='line'):
         ox, oy = self.ox, self.oy
         step = self.fill_step if kind == 'fill' else self.step
         n = len(pts)
         x0 = ox + float(pts[0][0])
         y0 = oy + float(pts[0][1])
-        self._move(x0, y0)
-        precise_sleep(self.hold)             # গেম জায়গাটা দেখে নিক
+        self._travel(x0, y0)                 # ধীরে পৌঁছাই
+        precise_sleep(max(self.hold, self.settle))   # থিতু হই — গেমের তুলির ডগা ধরুক
         self.mouse.down()
         precise_sleep(self.hold * 0.6)       # শুরুর বিন্দু ধরা পড়ুক
         px, py = x0, y0
@@ -170,13 +195,37 @@ class Painter:
         self.mouse.up()
         precise_sleep(self.off)              # কালি বন্ধ — অন্তত এক সেকেন্ড, তারপরেই অন্য জায়গায়
 
-    def click_at(self, x, y):
-        self._move(self.ox + x, self.oy + y)
-        precise_sleep(self.hold)
+    def click_at(self, x, y, absolute=False):
+        if absolute:
+            self._travel(x, y)
+        else:
+            self._travel(self.ox + x, self.oy + y)
+        precise_sleep(max(self.hold, self.settle))
         self.mouse.down()
-        precise_sleep(max(0.04, self.hold * 0.5))
+        precise_sleep(max(0.05, self.hold * 0.5))
         self.mouse.up()
         precise_sleep(max(self.hold, self.off))
+
+    # ---- গেমের রঙ/তুলি নিজে বদলানো (শেখানো থাকলে)
+    def _set_brush_px(self, px):
+        sl = self.slider
+        if not sl:
+            return False
+        try:
+            t = (float(px) - sl['p1']) / float(sl['p2'] - sl['p1'])
+            t = min(1.0, max(0.0, t))
+            x = sl['x1'] + (sl['x2'] - sl['x1']) * t
+            self.click_at(x, sl['y'], absolute=True)
+            return True
+        except Exception:
+            return False
+
+    def _pick_swatch(self, st):
+        sw = st.get('swatch')
+        if not sw:
+            return False
+        self.click_at(sw[0], sw[1], absolute=True)
+        return True
 
     def _select_tool(self, tool):
         if not self.hotkeys or tool == self._tool:
@@ -308,12 +357,28 @@ class Painter:
                 need = False
                 reason = st['label']
                 fill_only = False
-                if prev is not None:
-                    if st['color'] != prev['color']:
-                        need = True
-                    elif kind == 'draw' and last_draw_brush is not None and abs(st['brush'] - last_draw_brush) > 0.01:
-                        need = True
-                    elif kind == 'click' and self.fill_pause:
+                color_changed = (prev is None) or (st['color'] != prev['color'])
+                brush_changed = (kind == 'draw') and (last_draw_brush is None or abs(st['brush'] - last_draw_brush) > 0.01)
+                auto_done = False
+                if prev is None:
+                    # শুরুতেই শেখানো থাকলে রঙ ও তুলি নিজে ঠিক করে
+                    if st.get('swatch') and self._pick_swatch(st):
+                        auto_done = True
+                    if kind == 'draw' and self.slider:
+                        self._set_brush_px(st['brush'])
+                else:
+                    if color_changed:
+                        if st.get('swatch'):
+                            self._pick_swatch(st)
+                            auto_done = True
+                        else:
+                            need = True
+                    if brush_changed:
+                        if self.slider:
+                            self._set_brush_px(st['brush'])
+                        else:
+                            need = True
+                    if kind == 'click' and self.fill_pause and not need:
                         need = True
                         fill_only = True
                 self.notify('stage', index=si, count=nst, stage=st, need_change=need)
@@ -347,6 +412,42 @@ class Painter:
                     break
                 if not self._verify(st):
                     break
+            if self.stopped:
+                result = 'stopped'
+        finally:
+            try:
+                self.mouse.up()
+            except Exception:
+                pass
+        self.notify('finished', result=result)
+        return result
+
+
+    # ---- ট্রাভেল টেস্ট: কোন পদ্ধতিতে দুই দাগের মাঝে সংযোগ-দাগ পড়ে তা দেখার জন্য
+    def run_test(self, mouse_alt=None):
+        import numpy as _np
+        result = 'done'
+        try:
+            def vline(x, y):
+                return _np.array([[x, y], [x, y + 70]], dtype=_np.float32)
+            groups = [('জোড়া ১: লাফ (হুট করে)', 'jump', self.mouse),
+                      ('জোড়া ২: ধীর ছোট ধাপে', 'slow', self.mouse),
+                      ('জোড়া ৩: ধীর + অন্য মাউস পদ্ধতি', 'slow', mouse_alt or self.mouse)]
+            base = self.mouse
+            for gi, (label, mode, ms) in enumerate(groups):
+                if self.stopped:
+                    break
+                self.notify('progress', pct=int(100 * gi / 3), eta=0.0)
+                self.notify('verify_skip', msg=label)
+                bx = 20 + gi * 230
+                self.mouse = base
+                self.travel_mode = 'slow'
+                self._poll_keys()
+                self.draw_stroke(vline(bx, 20))
+                self.mouse = ms
+                self.travel_mode = mode
+                self.draw_stroke(vline(bx + 130, 120))
+            self.mouse = base
             if self.stopped:
                 result = 'stopped'
         finally:

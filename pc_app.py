@@ -14,7 +14,7 @@ import threading
 import time
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import cv2
 import numpy as np
@@ -31,7 +31,10 @@ DEFAULTS = {
     'mode': 3, 'two_pass': True, 'brush_big': 10, 'brush_small': 5, 'ratio': 0.6,
     'min_area': 6, 'step': 2, 'fill_step': 5, 'delay': 18, 'hold': 200, 'off': 1000,
     'hotkeys': True, 'fill_pause': True, 'verify': True, 'verify_passes': 2,
-    'fg_pause': True, 'countdown': 4, 'mouse_mode': 'cursor',
+    'fg_pause': True, 'countdown': 4, 'mouse_mode': 'input',
+    'travel': 'slow', 'travel_step': 6, 'travel_delay': 14, 'settle': 700,
+    'ai_key': '', 'ai_url': 'https://api.openai.com/v1', 'ai_model': 'gpt-image-1',
+    'swatches': [], 'slider': None,
 }
 
 def settings_path():
@@ -195,13 +198,13 @@ class App:
         # আঁকার ধরন
         tk.Label(p, text="আঁকার ধরন", font=('Nirmala UI', 11, 'bold')).pack(**pad)
         self.v_mode = tk.IntVar(value=c['mode'])
-        tk.Radiobutton(p, text="আউটলাইন + অটো ফিল-ক্লিক (বাকেট) — সুপারিশ: বড় অংশ ফিল টুলে এক ক্লিকে ভরে, সবচেয়ে দ্রুত ও পরিষ্কার",
+        tk.Radiobutton(p, text="লাইন আর্ট/সব ছবি (সুপারিশ): আগে কালো এরিয়া আউটলাইন + ফিল-ক্লিক, তারপর সরু ডিটেইল লাইন — আসল ছবির মতোই",
                        variable=self.v_mode, value=3, wraplength=560, justify='left').pack(**pad)
-        tk.Radiobutton(p, text="পুরো ভরাট — আউটলাইন + ঠাসা ভরাট (সব অংশ ঠিক যেটুকু দরকার শুধু সেটুকুতেই)",
+        tk.Radiobutton(p, text="পুরো ভরাট — কালো এরিয়া কলমেই ঠাসা ভরাট, তারপর সরু ডিটেইল (ফিল টুল লাগে না)",
                        variable=self.v_mode, value=0).pack(**pad)
-        tk.Radiobutton(p, text="শুধু আউটলাইন — একটানা বন্ধ রেখা (ভরাট নিজে বাকেট টুলে করবেন)",
+        tk.Radiobutton(p, text="শুধু আউটলাইন — একটানা বন্ধ রেখা + সরু ডিটেইল (ভরাট নিজে বাকেট টুলে করবেন)",
                        variable=self.v_mode, value=1).pack(**pad)
-        tk.Radiobutton(p, text="শুধু রেখা ধরে — লাইন আর্ট (প্রতিটা লাইন এক দাগে)",
+        tk.Radiobutton(p, text="শুধু মাঝের রেখা (সব দাগ সরু রেখা হয়ে যায় — আসল ছবির মতো হবে না, বিশেষ কাজে)",
                        variable=self.v_mode, value=2).pack(**pad)
 
         self.v_two = tk.IntVar(value=1 if c['two_pass'] else 0)
@@ -232,6 +235,20 @@ class App:
         self.scale(p, "জায়গায় পৌঁছে/শেষ বিন্দুতে অপেক্ষা (ms) — কলম নামানো-তোলার আগে", self.v_hold, 4, 600, 1)
         self.v_off = tk.IntVar(value=c['off'])
         self.scale(p, "কলম তোলার পর কালি বন্ধ রেখে অপেক্ষা (ms) — তারপরেই অন্য জায়গায় যাবে (গেমে ≥ ১০০০)", self.v_off, 0, 4000, 50)
+        tk.Label(p, text="এক জায়গা থেকে অন্য জায়গায় যাওয়া (কলম তোলা অবস্থায়)", font=('Nirmala UI', 10, 'bold')).pack(**pad)
+        self.v_travel = tk.StringVar(value=c['travel'])
+        trow = tk.Frame(p)
+        tk.Radiobutton(trow, text="ছোট ধীর ধাপে (সুপারিশ)", variable=self.v_travel, value='slow').pack(side='left')
+        tk.Radiobutton(trow, text="এক লাফে (দ্রুত অ্যাপে)", variable=self.v_travel, value='jump').pack(side='left', padx=10)
+        trow.pack(anchor='w', padx=24)
+        self.v_tstep = tk.IntVar(value=c['travel_step'])
+        self.scale(p, "যাত্রার স্টেপ (px) — ছোট = ধীর ও নিরাপদ", self.v_tstep, 1, 40, 1)
+        self.v_tdelay = tk.IntVar(value=c['travel_delay'])
+        self.scale(p, "যাত্রার প্রতি ধাপের বিরতি (ms)", self.v_tdelay, 0, 60, 1)
+        self.v_settle = tk.IntVar(value=c['settle'])
+        self.scale(p, "নতুন জায়গায় পৌঁছে থিতু হওয়ার অপেক্ষা (ms) — তারপর কলম নামবে", self.v_settle, 0, 3000, 50)
+        tk.Button(p, text="🧪 ট্রাভেল টেস্ট — ৩ জোড়া দাগ এঁকে দেখুন কোনটায় সংযোগ-দাগ আসে (লাফ / ধীর / ধীর+অন্য মাউস)",
+                  command=self.travel_test, wraplength=560).pack(fill='x', padx=12, pady=3)
         self.v_hotkeys = tk.IntVar(value=1 if c['hotkeys'] else 0)
         tk.Checkbutton(p, text="ফিল/ব্রাশ টুল নিজে চাপুক (ব্রাশ = B, ফিল = G — যেমন Roblox ড্রয়িং গেমে)",
                        variable=self.v_hotkeys, wraplength=560, justify='left').pack(**pad)
@@ -254,6 +271,25 @@ class App:
         tk.Radiobutton(rr, text="সরাসরি ইনপুট (Photoshop/গেম)", variable=self.v_mm, value='input').pack(side='left', padx=10)
         rr.pack(anchor='w', padx=24)
 
+        tk.Label(p, text="গেমের রঙ ও তুলি নিজে বদলানো (একবার শেখান)", font=('Nirmala UI', 10, 'bold')).pack(**pad)
+        crow = tk.Frame(p)
+        tk.Button(crow, text="🎨 প্যালেট শেখান", command=self.calibrate_palette).pack(side='left', padx=3)
+        tk.Button(crow, text="📏 তুলির স্লাইডার শেখান", command=self.calibrate_slider).pack(side='left', padx=3)
+        tk.Button(crow, text="মুছুন", command=self.clear_calibration).pack(side='left', padx=3)
+        crow.pack(anchor='w', padx=12)
+        self.lbl_calib = tk.Label(p, text=self.calib_text(), fg='#666', wraplength=560, justify='left')
+        self.lbl_calib.pack(**pad)
+        tk.Label(p, text="AI সংযোগ (ঐচ্ছিক) — লাইব্রেরিতে না থাকা বস্তু AI দিয়ে বানাতে; OpenAI-সামঞ্জস্যপূর্ণ API key লাগে",
+                 wraplength=560, justify='left', font=('Nirmala UI', 10, 'bold')).pack(**pad)
+        self.v_aikey = tk.StringVar(value=c['ai_key'])
+        tk.Entry(p, textvariable=self.v_aikey, width=46, show='*').pack(anchor='w', padx=12)
+        self.v_aiurl = tk.StringVar(value=c['ai_url'])
+        tk.Entry(p, textvariable=self.v_aiurl, width=46).pack(anchor='w', padx=12, pady=2)
+        self.v_aimodel = tk.StringVar(value=c['ai_model'])
+        tk.Entry(p, textvariable=self.v_aimodel, width=30).pack(anchor='w', padx=12)
+        tk.Button(p, text="✨ AI দিয়ে উপরের নামের ছবি বানান (পরীক্ষামূলক)", command=self.ai_object).pack(fill='x', padx=12, pady=3)
+        tk.Button(p, text="⚡ ফাস্ট মোড — দ্রুত অ্যাপে (Photoshop/Krita/Paint) কয়েক সেকেন্ডে", command=self.fast_mode,
+                  bg='#d9f2d9').pack(fill='x', padx=12, pady=3)
         tk.Button(p, text="🎮 Roblox ড্রয়িং গেমের জন্য সেটিং এক ক্লিকে", command=self.roblox_preset,
                   bg='#ffe9a8').pack(fill='x', padx=12, pady=4)
         tk.Button(p, text="টেস্ট ড্র — ছোট নমুনা এঁকে সেটিং ঠিক আছে কিনা দেখুন", command=self.test_draw).pack(fill='x', padx=12, pady=2)
@@ -312,6 +348,13 @@ class App:
         c['delay'] = int(self.v_delay.get())
         c['hold'] = int(self.v_hold.get())
         c['off'] = int(self.v_off.get())
+        c['travel'] = self.v_travel.get()
+        c['travel_step'] = int(self.v_tstep.get())
+        c['travel_delay'] = int(self.v_tdelay.get())
+        c['settle'] = int(self.v_settle.get())
+        c['ai_key'] = self.v_aikey.get().strip()
+        c['ai_url'] = self.v_aiurl.get().strip() or 'https://api.openai.com/v1'
+        c['ai_model'] = self.v_aimodel.get().strip() or 'gpt-image-1'
         c['verify'] = self.v_verify.get() == 1
         c['verify_passes'] = int(self.v_vpass.get())
         c['hotkeys'] = self.v_hotkeys.get() == 1
@@ -322,13 +365,28 @@ class App:
         save_settings(c)
 
     def preset(self, name):
-        # (সরু স্টেপ, ভরাট স্টেপ, বিরতি ms, অপেক্ষা ms, কালি-বন্ধ ms)
-        vals = {'game': (2, 5, 18, 200, 1000), 'mid': (3, 6, 12, 80, 300), 'fast': (8, 12, 1, 4, 0)}[name]
+        # (সরু স্টেপ, ভরাট স্টেপ, বিরতি ms, অপেক্ষা ms, কালি-বন্ধ ms, যাত্রা, যাত্রা-স্টেপ, যাত্রা-বিরতি, থিতু ms)
+        vals = {'game': (2, 5, 18, 200, 1000, 'slow', 6, 14, 700),
+                'mid': (3, 6, 12, 80, 300, 'slow', 10, 8, 250),
+                'fast': (8, 12, 0, 4, 0, 'jump', 20, 1, 20)}[name]
         self.v_step.set(vals[0])
         self.v_fstep.set(vals[1])
         self.v_delay.set(vals[2])
         self.v_hold.set(vals[3])
         self.v_off.set(vals[4])
+        self.v_travel.set(vals[5])
+        self.v_tstep.set(vals[6])
+        self.v_tdelay.set(vals[7])
+        self.v_settle.set(vals[8])
+
+    def fast_mode(self):
+        self.preset('fast')
+        self.v_fillp.set(0)
+        self.v_verify.set(0)
+        self.v_count.set(3)
+        self.v_mm.set('input')
+        messagebox.showinfo(APP_NAME, "ফাস্ট মোড চালু: বিরতি প্রায় নেই, এক লাফে যাত্রা, যাচাই বন্ধ।\n"
+                                      "এটা দ্রুত ড্রয়িং অ্যাপের জন্য। ফ্রেম-সীমিত গেমে লাফানো দাগ আসবে — সেখানে ‘Roblox সেটিং’ ব্যবহার করুন।")
 
     def roblox_preset(self):
         self.preset('game')
@@ -342,6 +400,131 @@ class App:
         messagebox.showinfo(APP_NAME, "সেট হয়েছে: আউটলাইন + অটো ফিল, ধীর-নিরাপদ গতি, তুলি ৫px।\n"
                                       "গেমে তুলির Thickness ৫ px রাখুন, স্টেডি/স্মুদিং কমান, রঙ কালো রাখুন।\n"
                                       "আগে ‘টেস্ট ড্র’ দিয়ে দেখে নিন।")
+
+    # ------------------------------------------------------------- গেমের UI শেখানো
+    def calib_text(self):
+        n = len(self.cfg.get('swatches') or [])
+        sl = self.cfg.get('slider')
+        return "প্যালেট: %s   |   তুলির স্লাইডার: %s" % (
+            ("%d রঙ শেখা আছে — রঙ বদলাতে নিজে ক্লিক করবে" % n) if n else "শেখানো নেই — রঙ বদলাতে পজ করবে",
+            "শেখা আছে — তুলির সাইজ নিজে বদলাবে" if sl else "শেখানো নেই — সাইজ বদলাতে পজ করবে")
+
+    def clear_calibration(self):
+        self.cfg['swatches'] = []
+        self.cfg['slider'] = None
+        save_settings(self.cfg)
+        self.lbl_calib.configure(text=self.calib_text())
+
+    def click_overlay(self, prompt, max_points, on_done):
+        """পুরো স্ক্রিনে হালকা স্তর; ক্লিকের জায়গাগুলো সংগ্রহ করে। Enter = শেষ, Esc = বাতিল"""
+        self.root.withdraw()
+        top = tk.Toplevel(self.root)
+        top.attributes('-fullscreen', True)
+        top.attributes('-topmost', True)
+        top.attributes('-alpha', 0.30)
+        top.configure(bg='black')
+        cv = tk.Canvas(top, bg='black', highlightthickness=0, cursor='crosshair')
+        cv.pack(fill='both', expand=True)
+        cv.create_text(40, 30, anchor='nw', fill='white', font=('Nirmala UI', 16), text=prompt)
+        pts = []
+
+        def click(e):
+            if len(pts) >= max_points:
+                return
+            pts.append((e.x_root, e.y_root))
+            cv.create_oval(e.x - 8, e.y - 8, e.x + 8, e.y + 8, outline='lime', width=3)
+            if len(pts) >= max_points:
+                finish()
+
+        def finish(e=None):
+            top.destroy()
+            self.root.after(500, lambda: on_done(list(pts)))
+
+        def cancel(e=None):
+            top.destroy()
+            self.root.deiconify()
+
+        cv.bind('<ButtonPress-1>', click)
+        top.bind('<Return>', finish)
+        top.bind('<Escape>', cancel)
+        top.focus_force()
+
+    def calibrate_palette(self):
+        def done(pts):
+            samples = []
+            for (x, y) in pts:
+                img = winmouse.grab_region(x - 4, y - 4, 9, 9)
+                if img is None:
+                    continue
+                col = np.median(img.reshape(-1, 3), axis=0)
+                samples.append([int(x), int(y), int(col[0]), int(col[1]), int(col[2])])
+            self.root.deiconify()
+            if not samples:
+                messagebox.showerror(APP_NAME, "রঙ পড়া গেল না (শুধু Windows-এ, Pillow লাগে)")
+                return
+            self.cfg['swatches'] = samples
+            save_settings(self.cfg)
+            self.lbl_calib.configure(text=self.calib_text())
+            self.update_estimate()
+
+        self.click_overlay("গেমের রঙের প্যালেটের প্রতিটা রঙের ঘরে একবার করে ক্লিক করুন (যত রঙ ইচ্ছা)।\n"
+                           "শেষ হলে Enter চাপুন।  Esc = বাতিল", 40, done)
+
+    def calibrate_slider(self):
+        def done(pts):
+            self.root.deiconify()
+            if len(pts) < 2:
+                return
+            p1 = simpledialog.askinteger(APP_NAME, "স্লাইডারের বাঁ প্রান্তে তুলির সাইজ কত px?", initialvalue=1)
+            p2 = simpledialog.askinteger(APP_NAME, "স্লাইডারের ডান প্রান্তে তুলির সাইজ কত px?", initialvalue=30)
+            if not p1 or not p2 or p1 == p2:
+                return
+            (xa, ya), (xb, yb) = pts[0], pts[1]
+            self.cfg['slider'] = {'x1': xa, 'x2': xb, 'y': int((ya + yb) / 2), 'p1': p1, 'p2': p2}
+            save_settings(self.cfg)
+            self.lbl_calib.configure(text=self.calib_text())
+
+        self.click_overlay("তুলির সাইজ স্লাইডারের একদম বাঁ প্রান্তে ক্লিক করুন, তারপর একদম ডান প্রান্তে ক্লিক করুন।\n"
+                           "Esc = বাতিল", 2, done)
+
+    def apply_palette(self, stages):
+        sw = self.cfg.get('swatches') or []
+        if not sw:
+            return
+        for st in stages:
+            col = st['color']
+            best = min(sw, key=lambda t: (t[2] - col[0]) ** 2 + (t[3] - col[1]) ** 2 + (t[4] - col[2]) ** 2)
+            st['swatch'] = (best[0], best[1])
+            st['color'] = (best[2], best[3], best[4])
+            if st.get('verify'):
+                st['verify'] = dict(st['verify'], color=st['color'])
+
+    # ------------------------------------------------------------- ট্রাভেল টেস্ট ও AI
+    def travel_test(self):
+        if self.rect is None:
+            messagebox.showinfo(APP_NAME, "আগে আঁকার জায়গা বেছে নিন (ছবি না থাকলেও চলবে)")
+            return
+        if self.painter is not None:
+            return
+        self.read_ui()
+        stages = [{'kind': 'draw', 'tool': 'brush', 'color': (0, 0, 0), 'brush': float(self.cfg['brush_small']),
+                   'strokes': [], 'label': "ট্রাভেল টেস্ট — ৩ জোড়া দাগ"}]
+        x0, y0 = self.rect[0], self.rect[1]
+        self._launch(stages, (x0 + 10, y0 + 10), verify=False, runner='test')
+
+    def ai_object(self):
+        text = self.v_obj.get().strip()
+        if not text:
+            messagebox.showinfo(APP_NAME, "আগে বস্তুর নাম/বর্ণনা লিখুন")
+            return
+        self.read_ui()
+        key, url, model = self.cfg['ai_key'], self.cfg['ai_url'], self.cfg['ai_model']
+        self.lbl_status.configure(text="AI ছবি বানাচ্ছে… (কয়েক সেকেন্ড)")
+
+        def work():
+            img, msg = library.ai_generate(text, key, url, model)
+            self.q.put(('online', img, msg))
+        threading.Thread(target=work, daemon=True).start()
 
     # ------------------------------------------------------------- ছবি
     def choose_image(self):
@@ -524,32 +707,49 @@ class App:
             bb = float(cfg['brush_big'])
             two = cfg['mode'] == 0 and cfg['two_pass'] and bb > bs * 1.5
             layer_stages = []
+
+            def split(strokes):
+                area = [it for it in strokes if engine.unpack(it)[2] != 'thin']
+                thin = [it for it in strokes if engine.unpack(it)[2] == 'thin']
+                return area, thin
+
+            def draw_stage(col, brush, strokes, label):
+                return {'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': brush, 'strokes': strokes, 'label': label}
+
             for li, (col, mask) in enumerate(layers):
                 stages = []
+                nm = li + 1
                 if cfg['mode'] == 3:
                     clicks = []
                     s3 = engine.layer_strokes(mask, bs, 3, cfg['ratio'], 1e9, True, clicks)
-                    if s3:
-                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bs, 'strokes': s3,
-                                       'label': "রঙ %d: আউটলাইন, তুলি %d px" % (li + 1, bs)})
+                    area, thin = split(s3)
+                    if area:
+                        stages.append(draw_stage(col, bs, area, "রঙ %d: কালো এরিয়ার আউটলাইন, তুলি %d px" % (nm, bs)))
                     if clicks:
                         stages.append({'kind': 'click', 'tool': 'fill', 'color': col, 'brush': bs, 'strokes': [],
-                                       'points': clicks, 'label': "রঙ %d: ফিল-ক্লিক (%d জায়গা)" % (li + 1, len(clicks))})
-                    layer_stages.append(stages)
-                    continue
-                if two:
-                    a, b = engine.layer_strokes_two(mask, bb, bs, cfg['ratio'])
-                    if a:
-                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bb, 'strokes': a,
-                                       'label': "রঙ %d: বড় তুলি %d px" % (li + 1, bb)})
-                    if b:
-                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bs, 'strokes': b,
-                                       'label': "রঙ %d: ছোট তুলি %d px" % (li + 1, bs)})
+                                       'points': clicks, 'label': "রঙ %d: ফিল-ক্লিক (%d জায়গা)" % (nm, len(clicks))})
+                    if thin:
+                        stages.append(draw_stage(col, bs, thin, "রঙ %d: সরু ডিটেইল, তুলি %d px" % (nm, bs)))
+                elif two:
+                    a2, b2 = engine.layer_strokes_two(mask, bb, bs, cfg['ratio'])
+                    if a2:
+                        stages.append(draw_stage(col, bb, a2, "রঙ %d: বড় তুলিতে ভেতর, %d px" % (nm, bb)))
+                    area, thin = split(b2)
+                    if area:
+                        stages.append(draw_stage(col, bs, area, "রঙ %d: ছোট তুলিতে কিনারা, %d px" % (nm, bs)))
+                    if thin:
+                        stages.append(draw_stage(col, bs, thin, "রঙ %d: সরু ডিটেইল, %d px" % (nm, bs)))
+                elif cfg['mode'] == 2:
+                    s2 = engine.layer_strokes(mask, bs, 2, cfg['ratio'])
+                    if s2:
+                        stages.append(draw_stage(col, bs, s2, "রঙ %d: মাঝের রেখা, তুলি %d px" % (nm, bs)))
                 else:
-                    s = engine.layer_strokes(mask, bs, cfg['mode'], cfg['ratio'])
-                    if s:
-                        stages.append({'kind': 'draw', 'tool': 'brush', 'color': col, 'brush': bs, 'strokes': s,
-                                       'label': "রঙ %d: তুলি %d px" % (li + 1, bs)})
+                    sx = engine.layer_strokes(mask, bs, cfg['mode'], cfg['ratio'])
+                    area, thin = split(sx)
+                    if area:
+                        stages.append(draw_stage(col, bs, area, "রঙ %d: এরিয়া, তুলি %d px" % (nm, bs)))
+                    if thin:
+                        stages.append(draw_stage(col, bs, thin, "রঙ %d: সরু ডিটেইল, তুলি %d px" % (nm, bs)))
                 layer_stages.append(stages)
             if cfg.get('verify'):
                 for (vcol, vmask), vst in zip(layers, layer_stages):
@@ -576,6 +776,11 @@ class App:
                 ink = can > 0
                 if cfg['mode'] == 3 and ink.sum() > 0 and (ink & ~mask).sum() > 0.5 * max(1, mask.sum()):
                     warn = "  ⚠ ফিল লিক করতে পারে — তুলি একটু বড় করে আবার প্রসেস করুন"
+            try:
+                sug = engine.suggest_brush(layers[0][1])
+                warn += "  💡 ছবির লাইন/দাগের সাধারণ মোটা ≈ %d px — তুলি এর কাছাকাছি রাখুন (এখন %d px)" % (sug, bs)
+            except Exception:
+                pass
             self.q.put(('processed', layers, layer_stages, prev, warn))
         except Exception as ex:
             self.q.put(('proc_err', "সমস্যা: %s" % ex))
@@ -622,10 +827,12 @@ class App:
         clicks = 0
         for stg in stages:
             if stg.get('kind') == 'click':
-                total += engine.estimate_clicks(len(stg['points']), hold, off)
+                total += engine.estimate_clicks(len(stg['points']), max(hold, float(self.cfg['settle']) / 1.5), off)
                 clicks += len(stg['points'])
             else:
-                total += engine.estimate_seconds(stg['strokes'], step, delay, hold, off, fstep)
+                total += engine.estimate_seconds(stg['strokes'], step, delay, hold, off, fstep,
+                                                 self.cfg['travel_step'] if self.cfg['travel'] == 'slow' else None,
+                                                 float(self.cfg['travel_delay']), float(self.cfg['settle']))
                 strokes += len(stg['strokes'])
         pauses = max(0, len(stages) - 1)
         self.lbl_est.configure(text="⏱ আনুমানিক সময়: %s  (স্ট্রোক %d, ফিল-ক্লিক %d%s)%s" % (
@@ -641,10 +848,11 @@ class App:
             messagebox.showinfo(APP_NAME, "আগে ‘প্রসেস’ করুন")
             return
         self.read_ui()
-        stages = self.selected_stages()
+        stages = [dict(st) for st in self.selected_stages()]
         if not stages:
             messagebox.showinfo(APP_NAME, "অন্তত একটা রঙ বেছে রাখুন")
             return
+        self.apply_palette(stages)
         x0, y0, x1, y1 = self.rect
         fw, fh = self.fit
         origin = (x0 + (x1 - x0 - fw) // 2, y0 + (y1 - y0 - fh) // 2)
@@ -672,7 +880,7 @@ class App:
         x0, y0 = self.rect[0], self.rect[1]
         self._launch(stages, (x0 + 10, y0 + 10), verify=False)
 
-    def _launch(self, stages, origin, verify=True):
+    def _launch(self, stages, origin, verify=True, runner='run'):
         if not winmouse.IS_WIN:
             messagebox.showerror(APP_NAME, "এই প্রোগ্রাম এখন শুধু Windows-এ মাউস চালাতে পারে")
             return
@@ -681,13 +889,17 @@ class App:
                 'fg_pause': self.cfg['fg_pause'], 'hotkeys': self.cfg['hotkeys'],
                 'fill_pause': self.cfg['fill_pause'], 'ratio': self.cfg['ratio'],
                 'verify': bool(self.cfg['verify'] and verify), 'verify_passes': self.cfg['verify_passes'],
-                'canvas': self.fit}
+                'canvas': self.fit, 'travel': self.cfg['travel'], 'travel_step': self.cfg['travel_step'],
+                'travel_delay_ms': self.cfg['travel_delay'], 'settle_ms': self.cfg['settle'],
+                'slider': self.cfg.get('slider')}
         try:
             mouse = winmouse.Mouse(self.cfg['mouse_mode'])
+            self._alt_mouse = winmouse.Mouse('cursor' if self.cfg['mouse_mode'] == 'input' else 'input')
         except Exception as ex:
             messagebox.showerror(APP_NAME, str(ex))
             return
         keys = winmouse.Keys()
+        self._runner = runner
         self.painter = painter.Painter(mouse, keys, stages, origin, pcfg, lambda k, **kw: self.q.put((k, kw)))
         self.make_panel(stages)
         self.root.withdraw()
@@ -739,7 +951,10 @@ class App:
             self.root.after(1000, lambda: self.count_down(n - 1))
         else:
             self.pn_msg.configure(text="আঁকা চলছে…")
-            threading.Thread(target=self.painter.run, daemon=True).start()
+            if getattr(self, '_runner', 'run') == 'test':
+                threading.Thread(target=lambda: self.painter.run_test(getattr(self, '_alt_mouse', None)), daemon=True).start()
+            else:
+                threading.Thread(target=self.painter.run, daemon=True).start()
 
     def toggle_pause(self):
         pt = self.painter

@@ -108,8 +108,8 @@ if IS_WIN:
 
         def move(self, x, y):
             if self.mode == 'input':
-                nx = int((x - self._vx) * 65535 / (self._vw - 1))
-                ny = int((y - self._vy) * 65535 / (self._vh - 1))
+                nx = int(65536 * (x - self._vx) // self._vw) + 1
+                ny = int(65536 * (y - self._vy) // self._vh) + 1
                 self._send(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny)
             else:
                 user32.SetCursorPos(int(x), int(y))

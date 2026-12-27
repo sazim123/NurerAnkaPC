@@ -539,3 +539,34 @@ def online_fetch(text, timeout=12):
         return None, "অনলাইনে মিলল না"
     except Exception as ex:
         return None, "ইন্টারনেট/সার্ভার সমস্যা: %s" % ex
+
+
+# ---------------------------------------------------------------- AI ছবি তৈরি (OpenAI-সামঞ্জস্যপূর্ণ API; পরীক্ষামূলক)
+def ai_generate(text, api_key, base_url='https://api.openai.com/v1', model='gpt-image-1', timeout=90):
+    """নাম/বর্ণনা -> সহজ কার্টুন ছবি। রিটার্ন (BGR বা None, বার্তা). API key ও ইন্টারনেট লাগে।"""
+    import base64
+    import engine
+    if not api_key:
+        return None, "AI API key দেওয়া হয়নি"
+    prompt = ("%s, simple flat cartoon drawing, thick clean black outline, flat solid colors, "
+              "no gradients, no shadows, plain pure white background, centered, no text" % text)
+    body = {'model': model, 'prompt': prompt, 'size': '1024x1024', 'n': 1}
+    try:
+        req = urllib.request.Request(
+            base_url.rstrip('/') + '/images/generations',
+            data=json.dumps(body).encode('utf-8'),
+            headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + api_key})
+        resp = json.loads(urllib.request.urlopen(req, timeout=timeout).read().decode('utf-8'))
+        item = resp['data'][0]
+        if item.get('b64_json'):
+            raw = base64.b64decode(item['b64_json'])
+        elif item.get('url'):
+            raw = urllib.request.urlopen(item['url'], timeout=timeout).read()
+        else:
+            return None, "AI থেকে ছবি আসেনি"
+        img = engine.decode_image(np.frombuffer(raw, np.uint8))
+        if img is None:
+            return None, "AI-র ছবি পড়া যায়নি"
+        return img, "AI দিয়ে বানানো: " + text
+    except Exception as ex:
+        return None, "AI সংযোগ সমস্যা: %s" % ex

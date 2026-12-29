@@ -58,6 +58,8 @@ class Painter:
         self.travel_delay = max(0.0, float(cfg.get('travel_delay_ms', 14.0))) / 1000.0
         self.settle = max(0.0, float(cfg.get('settle_ms', 700.0))) / 1000.0
         self.slider = cfg.get('slider')                        # {'x1','x2','y','p1','p2'} বা None
+        self.tool_pos = cfg.get('tool_pos') or {}                 # শেখানো বাটনের জায়গা {'brush':[x,y],'fill':..,'undo':..}
+        self.tool_keys = cfg.get('tool_keys') or dict(TOOL_KEYS)  # শর্টকাট কী
         self.verify_on = bool(cfg.get('verify', False))
         self.verify_passes = int(cfg.get('verify_passes', 2))
         self.ratio = float(cfg.get('ratio', 0.6))
@@ -228,13 +230,18 @@ class Painter:
         return True
 
     def _select_tool(self, tool):
-        if not self.hotkeys or tool == self._tool:
-            self._tool = tool
+        """টুল বদলানো: বাটনের জায়গা শেখানো থাকলে সেখানে ক্লিক, নইলে শর্টকাট কী (হটকি চালু থাকলে)"""
+        if tool == self._tool:
             return
-        key = TOOL_KEYS.get(tool)
-        if key and self.keys is not None and hasattr(self.keys, 'tap'):
-            self.keys.tap(key)
-            time.sleep(0.4)
+        pos = self.tool_pos.get(tool)
+        if pos:
+            self.click_at(pos[0], pos[1], absolute=True)
+            time.sleep(0.3)
+        elif self.hotkeys:
+            key = self.tool_keys.get(tool)
+            if key and self.keys is not None and hasattr(self.keys, 'tap'):
+                self.keys.tap(key)
+                time.sleep(0.4)
         self._tool = tool
 
     # ---- স্ট্রোকের তালিকা আঁকা (মূল ও মেরামত দুই জায়গায় ব্যবহার)
@@ -307,6 +314,9 @@ class Painter:
             over = engine.find_overflow(mask, inked)
             if int(over.sum()) > max(3000, 0.4 * total):
                 self.paused = True
+                up = self.tool_pos.get('undo')
+                if up:
+                    self.click_at(up[0], up[1], absolute=True)     # নিজেই একবার Undo
                 self.notify('leak', msg='বাইরে কালি ছড়িয়েছে মনে হচ্ছে (ফিল লিক?)')
                 if not self._wait_while_paused('leak', 'গেমে Undo (Z) করে F8 চাপুন'):
                     return False
@@ -323,7 +333,7 @@ class Painter:
             if not rep:
                 return True
             if self._tool != 'brush':
-                if self.hotkeys:
+                if self.hotkeys or self.tool_pos.get('brush'):
                     self._select_tool('brush')
                 else:
                     self.paused = True

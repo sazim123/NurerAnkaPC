@@ -19,12 +19,35 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import cv2
 import numpy as np
 
+import assets
 import engine
+import guide as guide_mod
 import library
 import painter
+import ui_theme as T
+import voice
 import winmouse
 
-APP_NAME = "নূরের আঁকা — PC"
+APP_NAME = "নূরের আঁকা"
+
+# গেম/অ্যাপ প্রোফাইল: কোন গেমে কোন বাটন কোথায় (বাচ্চাদের মতো করে বোঝানো)
+PROFILES = {
+    'A': {'name': "🎮 গেম ক — ওপরে Theme ও Submit, নিচে ১–৭ টুল বার",
+          'keys': {'brush': '1', 'fill': '5'}, 'hotkeys': True, 'mode': 3, 'timing': 'game', 'fillp': True,
+          'brush_hint': "নিচের টুল বারের ১ নম্বর ঘর (ব্রাশের ছবি)",
+          'fill_hint': "নিচের টুল বারের ৫ নম্বর ঘর (বালতির ছবি)",
+          'undo_hint': "ওপরে ডান দিকের বাঁকানো তীর (পেছনে ফেরার বাটন)"},
+    'B': {'name': "🎮 গেম খ — ওপরে Draw…, ডানে BRUSH ও FILL বাটন",
+          'keys': {'brush': 'B', 'fill': 'G'}, 'hotkeys': True, 'mode': 3, 'timing': 'game', 'fillp': True,
+          'brush_hint': "ডান পাশের BRUSH বাটন",
+          'fill_hint': "ডান পাশের FILL বাটন (বালতির ছবি)",
+          'undo_hint': "ডান পাশের UNDO বাটন"},
+    'X': {'name': "🖌 অন্য ড্রয়িং অ্যাপ (Photoshop, Krita, Paint…)",
+          'keys': {'brush': 'B', 'fill': 'G'}, 'hotkeys': False, 'mode': 0, 'timing': 'mid', 'fillp': False,
+          'brush_hint': "ব্রাশ/পেন টুলের বাটন",
+          'fill_hint': "বাকেট/ফিল টুলের বাটন",
+          'undo_hint': "Undo বাটন"},
+}
 
 DEFAULTS = {
     'bw': True, 'white': False, 'thr': 128, 'colors': 4, 'skip_biggest': False,
@@ -35,6 +58,7 @@ DEFAULTS = {
     'travel': 'slow', 'travel_step': 6, 'travel_delay': 14, 'settle': 700,
     'ai_key': '', 'ai_url': 'https://api.openai.com/v1', 'ai_model': 'gpt-image-1',
     'swatches': [], 'slider': None,
+    'profile': 'A', 'tool_keys': {'brush': '1', 'fill': '5'}, 'tool_pos': {}, 'voice': True,
 }
 
 def settings_path():
@@ -90,18 +114,18 @@ def bgr_to_photo(bgr, maxside):
 
 
 class ScrollFrame(tk.Frame):
-    def __init__(self, master):
+    def __init__(self, master, bg=None):
         tk.Frame.__init__(self, master)
-        self.canvas = tk.Canvas(self, highlightthickness=0)
+        self.canvas = tk.Canvas(self, highlightthickness=0, bg=bg) if bg else tk.Canvas(self, highlightthickness=0)
         self.vsb = tk.Scrollbar(self, orient='vertical', command=self.canvas.yview)
-        self.inner = tk.Frame(self.canvas)
+        self.inner = tk.Frame(self.canvas, bg=bg) if bg else tk.Frame(self.canvas)
         self.inner.bind('<Configure>', lambda e: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
         self.win = self.canvas.create_window((0, 0), window=self.inner, anchor='nw')
         self.canvas.configure(yscrollcommand=self.vsb.set)
         self.canvas.bind('<Configure>', lambda e: self.canvas.itemconfigure(self.win, width=e.width))
         self.canvas.pack(side='left', fill='both', expand=True)
         self.vsb.pack(side='right', fill='y')
-        self.canvas.bind_all('<MouseWheel>', self._wheel)
+        self.canvas.bind('<Enter>', lambda e: self.canvas.bind_all('<MouseWheel>', self._wheel))
 
     def _wheel(self, e):
         try:
@@ -135,41 +159,34 @@ class App:
         except Exception:
             pass
         root.title(APP_NAME)
-        root.geometry('620x900')
-        self.sf = ScrollFrame(root)
+        root.geometry('660x920')
+        root.configure(bg=T.BG)
+        try:
+            self._icon = tk.PhotoImage(data=assets.LOGO_B64)
+            root.iconphoto(True, self._icon)
+        except Exception:
+            pass
+        # অ্যাডভান্সড সেটিং (লুকানো জানালা) — সব ভ্যারিয়েবল এখানেই তৈরি হয়
+        self.adv = tk.Toplevel(root)
+        self.adv.title("অ্যাডভান্সড সেটিং")
+        self.adv.geometry('640x860')
+        self.adv_sf = ScrollFrame(self.adv)
+        self.adv_sf.pack(fill='both', expand=True)
+        self.build_advanced(self.adv_sf.inner)
+        self.adv.protocol('WM_DELETE_WINDOW', self.adv.withdraw)
+        self.adv.withdraw()
+        # সহজ মূল পর্দা
+        self.sf = ScrollFrame(root, bg=T.BG)
         self.sf.pack(fill='both', expand=True)
-        self.build_ui(self.sf.inner)
+        self.build_simple(self.sf.inner)
         root.after(100, self.poll)
+        self._auto_start = False
 
     # ------------------------------------------------------------- UI
-    def build_ui(self, p):
+    def build_advanced(self, p):
         c = self.cfg
         pad = {'padx': 12, 'pady': 3, 'anchor': 'w'}
-        tk.Label(p, text="নূরের আঁকা — অটো ড্রয়িং (PC)", font=('Nirmala UI', 16, 'bold')).pack(**pad)
-        tk.Label(p, text="হটকি:  F8 = পজ / চালু     Esc = থামানো", fg='#0a6').pack(**pad)
-
-        tk.Button(p, text="১. ছবি বাছাই করুন", command=self.choose_image).pack(fill='x', padx=12, pady=4)
-        self.lbl_src = tk.Label(p, text="(ছবি বাছা হয়নি)")
-        self.lbl_src.pack(padx=12)
-
-        tk.Label(p, text="অথবা বস্তুর নাম লিখুন (বাংলা বা English) — যেমন: গরু, cow, cupcake, জিরাফ, বিড়াল, গাড়ি",
-                 wraplength=560, justify='left').pack(**{'padx': 12, 'pady': 3, 'anchor': 'w'})
-        self.v_obj = tk.StringVar(value='')
-        tk.Entry(p, textvariable=self.v_obj, width=34, font=('Nirmala UI', 12)).pack(anchor='w', padx=12)
-        orow = tk.Frame(p)
-        tk.Button(orow, text="বস্তু বানিয়ে নিন", command=self.draw_object).pack(side='left', padx=3)
-        tk.Button(orow, text="অনলাইনে খুঁজুন (পরীক্ষামূলক)", command=self.online_object).pack(side='left', padx=3)
-        orow.pack(anchor='w', padx=12, pady=3)
-        tk.Label(p, text="লাইব্রেরিতে আছে: " + ", ".join(library.all_names()), wraplength=560, justify='left',
-                 fg='#666').pack(anchor='w', padx=12)
-
-        tk.Button(p, text="২. আঁকার জায়গা টেনে বেছে নিন (ড্রয়িং অ্যাপের ক্যানভাসের ওপর)",
-                  command=self.select_area).pack(fill='x', padx=12, pady=4)
-        tk.Button(p, text="🔍 ক্যানভাস নিজে খুঁজে নিন (পরীক্ষামূলক; পরে টেনে ঠিক করা যাবে)",
-                  command=self.auto_area).pack(fill='x', padx=12, pady=2)
-        self.lbl_area = tk.Label(p, text="(জায়গা বাছা হয়নি)")
-        self.lbl_area.pack(**pad)
-
+        tk.Label(p, text="⚙ অ্যাডভান্সড সেটিং — সাধারণত লাগে না", font=('Nirmala UI', 15, 'bold')).pack(**pad)
         # ছবির ধরন
         tk.Label(p, text="ছবির ধরন", font=('Nirmala UI', 11, 'bold')).pack(**pad)
         self.v_bw = tk.IntVar(value=1 if c['bw'] else 0)
@@ -293,28 +310,251 @@ class App:
         tk.Button(p, text="🎮 Roblox ড্রয়িং গেমের জন্য সেটিং এক ক্লিকে", command=self.roblox_preset,
                   bg='#ffe9a8').pack(fill='x', padx=12, pady=4)
         tk.Button(p, text="টেস্ট ড্র — ছোট নমুনা এঁকে সেটিং ঠিক আছে কিনা দেখুন", command=self.test_draw).pack(fill='x', padx=12, pady=2)
-        tk.Button(p, text="৩. প্রসেস করুন ও সময় দেখুন", command=self.process).pack(fill='x', padx=12, pady=8)
-        self.lbl_status = tk.Label(p, text="", wraplength=560, justify='left')
-        self.lbl_status.pack(**pad)
-        self.lbl_est = tk.Label(p, text="", font=('Nirmala UI', 11, 'bold'), fg='#06c', wraplength=560, justify='left')
-        self.lbl_est.pack(**pad)
-        self.box_layers = tk.Frame(p)
-        self.box_layers.pack(fill='x', padx=24)
-        self.lbl_prev = tk.Label(p)
-        self.lbl_prev.pack(padx=12, pady=4)
+    # ------------------------------------------------------------- কণ্ঠস্বর
+    def voice_on(self):
+        return bool(self.cfg.get('voice', True))
 
-        tk.Button(p, text="▶ ৪. শুরু করুন", bg='#2e9e4f', fg='white', font=('Nirmala UI', 13, 'bold'),
-                  command=self.start).pack(fill='x', padx=12, pady=10)
-        tk.Label(p, justify='left', wraplength=580, fg='#444', text=(
-            "কীভাবে ব্যবহার করবেন:\n"
-            "১) ড্রয়িং অ্যাপ/গেম খুলুন। তুলি হার্ড, ১০০% ওপাসিটি, স্টেডি/স্মুদিং সবচেয়ে কম রাখুন।\n"
-            "২) ড্রয়িং অ্যাপে তুলির সাইজ এখানকার ‘ছোট তুলি’-র px-এর সমান করুন।\n"
-            "৩) ছবি বাছুন বা বস্তুর নাম লিখুন → আঁকার জায়গা (নিজে টেনে বা অটো) → টেস্ট ড্র → প্রসেস → শুরু।\n"
-            "৪) প্রতি স্ট্রোকের পর কালি বন্ধ রেখে অপেক্ষা করে তবেই অন্য জায়গায় যায় — তাই লাফানো দাগ আসে না।\n"
-            "৫) রঙিন ছবিতে বড় রঙ আগে; প্রতি রঙের আগে পজ — ড্রয়িং অ্যাপে রঙ বেছে F8 চাপুন।\n"
-            "৬) শেষে প্রোগ্রাম স্ক্রিন দেখে ফাঁকা অংশ খুঁজে আবার কালি করে (স্মার্ট যাচাই)। যাচাইয়ের সময় মাউস ছোঁবেন না।\n"
-            "৭) পজ/চালু F8, থামাতে Esc। ফিল লিক করলে গেমের Undo (Z) চাপুন।")
-        ).pack(**pad)
+    def say(self, bn, en=None):
+        voice.speak(bn, en, self.voice_on())
+
+    def toggle_voice(self):
+        self.cfg['voice'] = not self.voice_on()
+        save_settings(self.cfg)
+        self.btn_voice.set_text("🔊 ভয়েস চালু" if self.voice_on() else "🔇 ভয়েস বন্ধ")
+        if self.voice_on():
+            self.say("ভয়েস চালু হয়েছে", "Voice is on")
+
+    # ------------------------------------------------------------- সহজ মূল পর্দা
+    def build_simple(self, p):
+        FB = T.FancyButton
+        head = tk.Frame(p, bg=T.PLUM)
+        head.pack(fill='x')
+        try:
+            self.logo = tk.PhotoImage(data=assets.LOGO_B64)
+            tk.Label(head, image=self.logo, bg=T.PLUM).pack(side='left', padx=16, pady=12)
+        except Exception:
+            pass
+        tb = tk.Frame(head, bg=T.PLUM)
+        tb.pack(side='left', pady=12)
+        tk.Label(tb, text="নূরের আঁকা", bg=T.PLUM, fg='white', font=(T.FONT, 26, 'bold')).pack(anchor='w')
+        tk.Label(tb, text="ছবি আঁকার যাদুকর  ✨", bg=T.PLUM, fg=T.SUN, font=(T.FONT, 13)).pack(anchor='w')
+        tk.Frame(p, bg=T.SUN, height=5).pack(fill='x')
+
+        # কোথায় আঁকবেন
+        c0 = T.card(p, '🎨', "কোথায় আঁকবেন?", T.PURPLE)
+        self.v_profile = tk.StringVar(value=self.cfg.get('profile', 'A'))
+        for key in ('A', 'B', 'X'):
+            tk.Radiobutton(c0, text=PROFILES[key]['name'], variable=self.v_profile, value=key, bg=T.CARD,
+                           activebackground=T.CARD, fg=T.INK, font=(T.FONT, 12), anchor='w', justify='left',
+                           wraplength=540, command=self.on_profile).pack(fill='x', pady=1)
+
+        # ধাপ ১
+        c1 = T.card(p, '১', "কী আঁকবেন? ছবি বাছুন, অথবা নাম লিখুন", T.CORAL)
+        FB(c1, "📁  ছবি বাছুন", self.choose_image, bg=T.CORAL, parent_bg=T.CARD).pack(fill='x', pady=4)
+        self.lbl_src = tk.Label(c1, text="(এখনো ছবি বাছা হয়নি)", bg=T.CARD, fg=T.SOFT, font=(T.FONT, 11))
+        self.lbl_src.pack(anchor='w')
+        tk.Label(c1, text="অথবা নাম লিখুন — যেমন: গরু, কাপকেক, জিরাফ, cat, car", bg=T.CARD, fg=T.INK,
+                 font=(T.FONT, 11)).pack(anchor='w', pady=(8, 2))
+        orow = tk.Frame(c1, bg=T.CARD)
+        orow.pack(fill='x')
+        self.v_obj = tk.StringVar(value='')
+        tk.Entry(orow, textvariable=self.v_obj, font=(T.FONT, 15), relief='flat', bg='#FFF8E6',
+                 highlightthickness=2, highlightbackground=T.SUN, highlightcolor=T.CORAL).pack(side='left', fill='x', expand=True, ipady=6)
+        FB(orow, "🪄 বানাও", self.draw_object, bg=T.SUN, fg=T.INK, parent_bg=T.CARD, width=130, height=46).pack(side='left', padx=(8, 0))
+        tk.Label(c1, text="আছে: " + ", ".join(library.all_names()), bg=T.CARD, fg=T.SOFT, font=(T.FONT, 9),
+                 wraplength=540, justify='left').pack(anchor='w', pady=(4, 0))
+
+        # ধাপ ২
+        c2 = T.card(p, '২', "কোথায় আঁকবেন? ক্যানভাসের জায়গা দেখান", T.TEAL)
+        FB(c2, "🖱  মাউস টেনে জায়গা বাছুন", self.select_area, bg=T.TEAL, parent_bg=T.CARD).pack(fill='x', pady=4)
+        FB(c2, "🔍  প্রোগ্রাম নিজে খুঁজে নিক", self.auto_area, bg=T.SKY, parent_bg=T.CARD, height=46).pack(fill='x', pady=2)
+        self.lbl_area = tk.Label(c2, text="(জায়গা বাছা হয়নি)", bg=T.CARD, fg=T.SOFT, font=(T.FONT, 11))
+        self.lbl_area.pack(anchor='w')
+
+        # ধাপ ৩
+        c3 = T.card(p, '৩', "বাটন চেনান (একবারই করতে হয়)", T.PURPLE)
+        tk.Label(c3, text="গেমের ব্রাশ ও ফিল বাটন কোথায় — আমি মুখে বলে দেব, আপনি শুধু রঙিন গোল চিহ্ন টেনে বসাবেন।",
+                 bg=T.CARD, fg=T.INK, font=(T.FONT, 11), wraplength=540, justify='left').pack(anchor='w')
+        FB(c3, "🧭  বাটন চেনান", self.run_guide, bg=T.PURPLE, parent_bg=T.CARD).pack(fill='x', pady=4)
+        self.lbl_guide = tk.Label(c3, text=self.guide_text(), bg=T.CARD, fg=T.SOFT, font=(T.FONT, 11),
+                                  wraplength=540, justify='left')
+        self.lbl_guide.pack(anchor='w')
+
+        # ধাপ ৪
+        c4 = T.card(p, '৪', "আঁকা শুরু!", T.GREEN)
+        br = tk.Frame(c4, bg=T.CARD)
+        br.pack(fill='x', pady=(0, 4))
+        tk.Label(br, text="গেমে তুলির সাইজ (px):", bg=T.CARD, fg=T.INK, font=(T.FONT, 12)).pack(side='left')
+        FB(br, "−", lambda: self.bump_brush(-1), bg=T.SOFT, parent_bg=T.CARD, width=46, height=40, radius=12).pack(side='left', padx=6)
+        tk.Label(br, textvariable=self.v_small, bg=T.CARD, fg=T.CORAL, font=(T.FONT, 20, 'bold'), width=3).pack(side='left')
+        FB(br, "+", lambda: self.bump_brush(1), bg=T.SOFT, parent_bg=T.CARD, width=46, height=40, radius=12).pack(side='left', padx=6)
+        tk.Label(c4, text="👉 গেমে তুলির সাইজ ঠিক এই px-এ রাখুন (আমি বলে দেব)", bg=T.CARD, fg=T.SOFT,
+                 font=(T.FONT, 10)).pack(anchor='w')
+        FB(c4, "🚀  আঁকা শুরু করুন", self.start_simple, bg=T.GREEN, parent_bg=T.CARD, height=66,
+           font=(T.FONT, 18, 'bold'), radius=22).pack(fill='x', pady=8)
+        self.lbl_status = tk.Label(c4, text="", bg=T.CARD, fg=T.INK, font=(T.FONT, 11), wraplength=540, justify='left')
+        self.lbl_status.pack(anchor='w')
+        self.lbl_est = tk.Label(c4, text="", bg=T.CARD, fg=T.SKY, font=(T.FONT, 12, 'bold'), wraplength=540, justify='left')
+        self.lbl_est.pack(anchor='w', pady=2)
+        self.box_layers = tk.Frame(c4, bg=T.CARD)
+        self.box_layers.pack(fill='x')
+        self.lbl_prev = tk.Label(c4, bg=T.CARD)
+        self.lbl_prev.pack(pady=6)
+
+        # নিচের সারি
+        foot = tk.Frame(p, bg=T.BG)
+        foot.pack(fill='x', padx=18, pady=10)
+        FB(foot, "⚙ অ্যাডভান্সড", self.open_advanced, bg='#8C7FB0', width=150, height=44, radius=14).pack(side='left', padx=4)
+        FB(foot, "❓ সাহায্য", self.show_help, bg=T.SKY, width=120, height=44, radius=14).pack(side='left', padx=4)
+        self.btn_voice = FB(foot, "🔊 ভয়েস চালু" if self.voice_on() else "🔇 ভয়েস বন্ধ", self.toggle_voice, bg=T.CORAL,
+                            width=150, height=44, radius=14)
+        self.btn_voice.pack(side='left', padx=4)
+        tk.Label(p, text="⌨  F8 = পজ / চালু        Esc = থামান", bg=T.BG, fg=T.SOFT, font=(T.FONT, 11, 'bold')).pack(pady=(0, 16))
+
+    def open_advanced(self):
+        self.adv.deiconify()
+        self.adv.lift()
+
+    def bump_brush(self, d):
+        v = max(1, min(30, int(self.v_small.get()) + d))
+        self.v_small.set(v)
+        self.cfg['brush_small'] = v
+        save_settings(self.cfg)
+        self.say("গেমে তুলির সাইজ %d করুন" % v, "Set the game brush size to %d" % v)
+
+    def show_help(self):
+        messagebox.showinfo(APP_NAME,
+                            "🎨 খুব সহজ — ৪টা ধাপ:\n\n"
+                            "১) ছবি বাছুন, অথবা নাম লিখে ‘বানাও’ চাপুন (গরু, কাপকেক...)\n"
+                            "২) গেমের ক্যানভাসের ওপর মাউস টেনে জায়গা দেখান\n"
+                            "৩) ‘বাটন চেনান’ — আমি বলব, আপনি রঙিন গোল চিহ্ন টেনে গেমের বাটনে বসাবেন (একবারই)\n"
+                            "৪) গেমে তুলির সাইজ মিলিয়ে ‘আঁকা শুরু’ চাপুন\n\n"
+                            "⏸ F8 = পজ / চালু        ⏹ Esc = থামান\n"
+                            "অ্যাপ নিজেই বলে দেবে কখন কী করতে হবে।")
+
+    # ------------------------------------------------------------- প্রোফাইল
+    def on_profile(self):
+        self.apply_profile(self.v_profile.get(), announce=True)
+
+    def apply_profile(self, key, announce=True):
+        pr = PROFILES.get(key, PROFILES['A'])
+        self.cfg['profile'] = key
+        self.cfg['tool_keys'] = dict(pr['keys'])
+        self.v_hotkeys.set(1 if pr['hotkeys'] else 0)
+        self.v_mode.set(pr['mode'])
+        self.v_fillp.set(1 if pr['fillp'] else 0)
+        self.preset(pr['timing'])
+        if key in ('A', 'B'):
+            self.v_small.set(5)
+            self.v_bw.set(1)
+            self.v_fg.set(1)
+            self.toggle_type()
+        self.read_ui()
+        if hasattr(self, 'lbl_guide'):
+            self.lbl_guide.configure(text=self.guide_text())
+        if announce:
+            self.say("ঠিক আছে। এখন বাটন চেনানোর ধাপটা করুন", "OK. Now teach me the buttons")
+
+    # ------------------------------------------------------------- বাটন চেনানো (গাইড)
+    def guide_text(self):
+        tp = self.cfg.get('tool_pos') or {}
+        names = {'brush': 'ব্রাশ', 'fill': 'ফিল', 'undo': 'আনডু'}
+        got = [names[k] for k in ('brush', 'fill', 'undo') if tp.get(k)]
+        n = len(self.cfg.get('swatches') or [])
+        if not got and not n:
+            return "এখনো চেনানো হয়নি — না চেনালেও চলবে (তখন কীবোর্ড শর্টকাট ব্যবহার হবে)।"
+        return "✔ চেনা আছে: " + (", ".join(got) if got else "—") + ("   |   রঙের ঘর: %d টি" % n if n else "")
+
+    def run_guide(self):
+        pr = PROFILES.get(self.cfg.get('profile', 'A'), PROFILES['A'])
+        steps = [
+            {'key': 'brush', 'title': "ব্রাশ বাটন", 'label': "ব্রাশ", 'color': '#FF4D4D',
+             'bn': "লাল গোল চিহ্নটা মাউস দিয়ে টেনে গেমের ব্রাশ বাটনের ঠিক ওপরে বসান।\n👉 " + pr['brush_hint'],
+             'en': "Drag the red circle and put it on the brush button of the game."},
+            {'key': 'fill', 'title': "ফিল (বালতি) বাটন", 'label': "ফিল", 'color': '#2EA3FF',
+             'bn': "নীল গোল চিহ্নটা টেনে ফিল বাটনের ওপর বসান — যেটা রঙ ভরে দেয়।\n👉 " + pr['fill_hint'],
+             'en': "Drag the blue circle onto the fill bucket button."},
+            {'key': 'undo', 'title': "আনডু (পেছনে) বাটন", 'label': "আনডু", 'color': '#FFB703', 'optional': True,
+             'bn': "হলুদ গোল চিহ্নটা আনডু বাটনের ওপর বসান। ভুল হলে প্রোগ্রাম এটা চেপে পেছনে ফিরবে। না চাইলে ‘বাদ দিন’।\n👉 " + pr['undo_hint'],
+             'en': "Put the yellow circle on the undo button, or skip."},
+            {'key': 'palette', 'title': "রঙের ঘর (ঐচ্ছিক)", 'label': "রঙ", 'color': '#9B5DE5', 'optional': True, 'multi': True,
+             'bn': "গেমে যত রঙের ঘর আছে, প্রতিটার ওপর একটা করে বেগুনি চিহ্ন বসান। নতুন চিহ্ন আনতে ‘আরেকটা রঙ’ চাপুন। রঙ নিজে বদলাতে না চাইলে ‘বাদ দিন’।",
+             'en': "Put a purple circle on each color box. Press add for more, or skip."},
+        ]
+        self.say("চলুন বাটন চেনাই। আমি বলব, আপনি শুধু রঙিন গোল চিহ্ন টেনে বসাবেন", "Let's teach me the buttons. Just drag the colored circles.")
+        guide_mod.Guide(self, steps, self.after_guide)
+
+    def after_guide(self, res):
+        tp = {}
+        for k in ('brush', 'fill', 'undo'):
+            if res.get(k):
+                tp[k] = [int(res[k][0][0]), int(res[k][0][1])]
+        self.cfg['tool_pos'] = tp
+        pal = res.get('palette') or []
+        self.root.after(700, lambda: self._sample_palette(pal))
+
+    def _sample_palette(self, pts):
+        samples = []
+        for (x, y) in pts:
+            img = winmouse.grab_region(x - 4, y - 4, 9, 9)
+            if img is None:
+                continue
+            col = np.median(img.reshape(-1, 3), axis=0)
+            samples.append([int(x), int(y), int(col[0]), int(col[1]), int(col[2])])
+        self.cfg['swatches'] = samples
+        save_settings(self.cfg)
+        self.root.deiconify()
+        try:
+            self.lbl_calib.configure(text=self.calib_text())
+        except Exception:
+            pass
+        self.lbl_guide.configure(text=self.guide_text())
+        self.update_estimate()
+        self.say("বাটন চেনানো শেষ। ধন্যবাদ!", "Done. Thank you!")
+        if self.cfg.get('tool_pos') and winmouse.IS_WIN:
+            if messagebox.askyesno(APP_NAME, "প্রোগ্রাম এখন বাটনগুলো একবার চেপে দেখাবে — ঠিকমতো চাপছে কিনা দেখতে চান?\n(গেম সামনে রাখুন)"):
+                self.test_buttons()
+
+    def test_buttons(self):
+        tp = self.cfg.get('tool_pos') or {}
+        if not tp or not winmouse.IS_WIN:
+            return
+        self.root.withdraw()
+        mode = self.cfg['mouse_mode']
+
+        def work():
+            try:
+                mouse = winmouse.Mouse(mode)
+                pt = painter.Painter(mouse, winmouse.Keys(), [], (0, 0),
+                                     {'hold_ms': 150, 'off_ms': 300, 'settle_ms': 300, 'travel': 'slow',
+                                      'travel_step': 12, 'travel_delay_ms': 6}, lambda k, **kw: None)
+                self.q.put(('say', "৩ সেকেন্ড পরে শুরু। গেমটা সামনে রাখুন", "Starting in three seconds. Keep the game in front."))
+                time.sleep(3.5)
+                for key, bn, en in (('brush', 'ব্রাশ', 'brush'), ('fill', 'ফিল', 'fill')):
+                    if tp.get(key):
+                        self.q.put(('say', "এখন %s বাটন চাপছি" % bn, "Now clicking the %s button" % en))
+                        time.sleep(1.2)
+                        pt.click_at(tp[key][0], tp[key][1], absolute=True)
+                        time.sleep(2.2)
+                self.q.put(('tested',))
+            except Exception as ex:
+                self.q.put(('proc_err', str(ex)))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------- শুরু (সহজ)
+    def start_simple(self):
+        if self.painter is not None or self.busy:
+            return
+        if self.img is None:
+            self.say("আগে ছবি বাছুন, অথবা একটা নাম লিখুন", "First choose a picture or type a name")
+            messagebox.showinfo(APP_NAME, "ধাপ ১: আগে ছবি বাছুন, অথবা একটা বস্তুর নাম লিখে ‘বানাও’ চাপুন")
+            return
+        if self.fit is None:
+            self.say("এবার ক্যানভাসের জায়গা দেখান", "Now show me the canvas area")
+            messagebox.showinfo(APP_NAME, "ধাপ ২: ক্যানভাসের জায়গা বাছুন")
+            return
+        self._auto_start = True
+        self.process()
 
     def scale(self, parent, text, var, a, b, res):
         tk.Label(parent, text=text, wraplength=560, justify='left').pack(anchor='w', padx=12 if parent is not self.box_bw and parent is not self.box_col else 0)
@@ -791,15 +1031,16 @@ class App:
         self.var_inc = []
         if len(self.layers) < 2:
             return
-        tk.Label(self.box_layers, text="আঁকার ক্রম (বড় রঙ আগে) — যে রঙ আঁকবেন না তার টিক তুলে দিন:").pack(anchor='w')
+        tk.Label(self.box_layers, text="আঁকার ক্রম (বড় রঙ আগে) — যে রঙ আঁকবেন না তার টিক তুলে দিন:",
+                 bg=T.CARD, fg=T.INK, wraplength=520, justify='left').pack(anchor='w')
         for i, (col, mask) in enumerate(self.layers):
             v = tk.IntVar(value=self.include[i] if i < len(self.include) and not self.include[i] is None else 1)
             self.var_inc.append(v)
-            row = tk.Frame(self.box_layers)
+            row = tk.Frame(self.box_layers, bg=T.CARD)
             tk.Label(row, bg=hexcolor(col), width=3).pack(side='left', padx=4)
             area = 100.0 * mask.sum() / mask.size
             tk.Checkbutton(row, text="রঙ %d — %.0f%% জায়গা" % (i + 1, area), variable=v,
-                           command=self.update_estimate).pack(side='left')
+                           command=self.update_estimate, bg=T.CARD, activebackground=T.CARD).pack(side='left')
             row.pack(anchor='w')
 
     def selected_stages(self):
@@ -891,7 +1132,8 @@ class App:
                 'verify': bool(self.cfg['verify'] and verify), 'verify_passes': self.cfg['verify_passes'],
                 'canvas': self.fit, 'travel': self.cfg['travel'], 'travel_step': self.cfg['travel_step'],
                 'travel_delay_ms': self.cfg['travel_delay'], 'settle_ms': self.cfg['settle'],
-                'slider': self.cfg.get('slider')}
+                'slider': self.cfg.get('slider'),
+                'tool_pos': self.cfg.get('tool_pos') or {}, 'tool_keys': self.cfg.get('tool_keys') or {}}
         try:
             mouse = winmouse.Mouse(self.cfg['mouse_mode'])
             self._alt_mouse = winmouse.Mouse('cursor' if self.cfg['mouse_mode'] == 'input' else 'input')
@@ -997,7 +1239,13 @@ class App:
     def handle(self, kind, data):
         if kind == 'proc_err':
             self.busy = False
+            self._auto_start = False
             self.lbl_status.configure(text=data[0])
+        elif kind == 'say':
+            self.say(data[0], data[1] if len(data) > 1 else None)
+        elif kind == 'tested':
+            self.root.deiconify()
+            self.say("পরীক্ষা শেষ", "Test finished")
         elif kind == 'processed':
             layers, layer_stages, prev, warn = data
             self.busy = False
@@ -1009,11 +1257,26 @@ class App:
             self.lbl_prev.configure(image=self.photo_prev)
             self.lbl_status.configure(text="প্রস্তুত ✔ — রঙের স্তর: %d টি%s" % (len(layers), warn))
             self.update_estimate()
+            if self._auto_start:
+                self._auto_start = False
+                b = int(self.cfg['brush_small'])
+                self.say("গেমে তুলির সাইজ %d পিক্সেল করে নিন। এখন আঁকা শুরু হবে" % b,
+                         "Set the game brush size to %d. Drawing will start now." % b)
+                self.start()
         elif kind == 'stage' and self.panel is not None:
             stg = data['stage']
             self.pn_swatch.configure(bg=hexcolor(stg['color']))
             self.pn_stage.configure(text="ধাপ %d/%d — %s" % (data['index'] + 1, data['count'], stg['label']))
         elif kind == 'paused' and self.panel is not None:
+            kd = data.get('kind')
+            if kd == 'fill':
+                self.say("আউটলাইন ঠিক আছে কিনা দেখুন। ঠিক থাকলে এফ-এইট চাপুন", "Check the outline. If good, press F8 to fill.")
+            elif kd == 'change':
+                self.say("ড্রয়িং অ্যাপে রঙ আর তুলির সাইজ ঠিক করুন, তারপর এফ-এইট চাপুন", "Set the color and brush, then press F8.")
+            elif kd == 'fg':
+                self.say("অন্য একটা উইন্ডো সামনে এসেছে। গেম সামনে আনুন, তারপর এফ-এইট চাপুন", "Another window came in front. Bring the game back, then press F8.")
+            elif kd == 'leak':
+                self.say("ফিল বাইরে ছড়িয়েছে। আনডু করে এফ-এইট চাপুন", "The fill leaked. Undo, then press F8.")
             if data.get('kind') == 'fill':
                 self.pn_msg.configure(text="⏸ আউটলাইন ঠিক আছে কিনা দেখুন। রঙ ঠিক থাকলে F8 চাপুন — এবার প্রতিটা এলাকার ভেতরে ফিল ক্লিক হবে", fg='#c40')
                 try:
@@ -1070,6 +1333,7 @@ class App:
             self.painter = None
             self.root.deiconify()
             self.lbl_status.configure(text="ড্রয়িং শেষ ✔" if res == 'done' else "থামানো হয়েছে")
+            self.say("আঁকা শেষ! দারুণ হয়েছে" if res == 'done' else "আঁকা থামানো হয়েছে", "Drawing finished!" if res == 'done' else "Stopped")
             try:
                 self.root.bell()
             except Exception:

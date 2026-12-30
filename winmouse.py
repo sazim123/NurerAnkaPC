@@ -80,6 +80,11 @@ if IS_WIN:
             self._prev[name] = now
             return now and not was
 
+        def combo(self, mod, vk):
+            for v, up in ((mod, 0), (vk, 0), (vk, 2), (mod, 2)):
+                user32.keybd_event(v, user32.MapVirtualKeyW(v, 0), up, 0)
+                time.sleep(0.03)
+
         def tap(self, ch):
             """একটা অক্ষর কী চাপে (স্ক্যানকোড সহ — গেমেও কাজ করে)"""
             vk = ord(ch.upper())

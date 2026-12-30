@@ -377,7 +377,8 @@ class App:
             tk.Radiobutton(o, text=text, variable=self.v_bw, value=val, command=self.toggle_type, **rb).pack(fill='x')
         for name, text, on in (('bg', "ব্যাকগ্রাউন্ডও আঁকবে", 1), ('merge', "কাছাকাছি শেড এক রঙ করবে (সময় বাঁচে)", 1),
                                ('shade', "শেষে আলো-ছায়া (Opacity ৩০%)", 0), ('manual', "বালতি আমি নিজে দেব (শুধু আউটলাইন)", 0),
-                               ('four', "⏱ ৪ মিনিটের প্রতিযোগিতা", 0)):
+                               ('four', "⏱ ৪ মিনিটের প্রতিযোগিতা", 0),
+                               ('ps', "Photoshop-এ আঁকব (হুবহু ভরাট)", 0), ('line', "লাইন আর্ট: প্রতিটা দাগ একবার", 0)):
             var = tk.IntVar(value=int(self.cfg.get(name, on)))
             setattr(self, 'v_' + name, var)
             tk.Checkbutton(o, text=text, variable=var, **rb).pack(fill='x')
@@ -635,7 +636,7 @@ class App:
         c['countdown'] = int(self.v_count.get())
         c['fg_pause'] = self.v_fg.get() == 1
         c['mouse_mode'] = self.v_mm.get()
-        for k in ('bg', 'merge', 'shade', 'manual', 'four'):
+        for k in ('bg', 'merge', 'shade', 'manual', 'four', 'ps', 'line'):
             c[k] = getattr(self, 'v_' + k).get() == 1
         c['skip_biggest'] = not c['bg']
         c['mode'] = 1 if c['manual'] else 0
@@ -644,6 +645,11 @@ class App:
         if c['manual']:
             c['verify'] = False
         save_settings(c)
+        c['ratio'] = min(c['ratio'], 0.5)
+        if c['ps']:
+            c.update(delay=3, step=3, fill_step=6, hold=25, off=50, settle=40, travel='jump')
+        if c['ps'] or c['line']:
+            c['verify'] = False
         if c['four']:
             c.update(colors=min(c['colors'], 8), merge=True, min_area=max(c['min_area'], 40), brush_big=16,
                      brush_small=7, step=4, fill_step=10, delay=8, hold=60, off=120, settle=150,
@@ -833,6 +839,7 @@ class App:
             t = cv2.threshold(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0]
             self.v_thr.set(int(min(220, max(60, t))))
         self.toggle_type()
+        self.v_line.set(int(not colorful and (cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) < 128).mean() < 0.25))
         self.layers = []
         self.layer_stages = []
         self.lbl_src.configure(text=label)
@@ -986,9 +993,35 @@ class App:
         fit = self.fit
         threading.Thread(target=self._process_worker, args=(cfg, img, fit), daemon=True).start()
 
+    def _special_worker(self, cfg, img, w, h):
+        prev = np.full((h, w, 3), 255, np.uint8)
+
+        def stage(col, brush, label, **kw):
+            return dict(kind='draw', tool='brush', color=col, brush=brush, strokes=[], label=label, **kw)
+        stages = []
+        if cfg['line']:
+            mask = cv2.cvtColor(engine.resize_to(img, w, h), cv2.COLOR_BGR2GRAY) <= cfg['thr']
+            bs = engine.suggest_brush(mask)
+            chains, thick = engine.lineart_strokes(mask, bs)
+            stages.append(stage((0, 0, 0), bs, "লাইন আর্ট"))
+            stages[0]['strokes'] = [(0, c, 'thin') for c in chains] + engine.layer_strokes(thick, bs, 0, 0.5, thin=False)
+            prev[engine.simulate(stages[0]['strokes'], w, h, bs) > 0] = 0
+            warn = "তুলি %d px রাখুন" % bs
+        else:
+            for col, poly in engine.flat_regions(img, w, h):
+                if not stages or stages[-1]['color'] != col:
+                    stages.append(stage(col, 1, "রঙ %d" % (len(stages) + 1), lasso=True))
+                stages[-1]['strokes'].append((0, poly, 'lasso'))
+                cv2.fillPoly(prev, [poly.astype(np.int32)], col)
+            warn = "%d বার রঙ বদলাতে হবে" % len(stages)
+        self.q.put(('processed', [((0, 0, 0), np.zeros((h, w), bool))], [stages], prev, warn))
+
     def _process_worker(self, cfg, img, fit):
         try:
             w, h = fit
+            if cfg['ps'] or cfg['line']:
+                self._special_worker(cfg, img, w, h)
+                return
             layers = engine.build_layers(img, w, h, bw=cfg['bw'], draw_white=cfg['white'], thr=cfg['thr'],
                                          colors=cfg['colors'], min_area=cfg['min_area'],
                                          skip_biggest=cfg['skip_biggest'], merge=cfg['merge'])
@@ -1011,6 +1044,12 @@ class App:
             for li, (col, mask) in enumerate(layers):
                 stages = []
                 nm = li + 1
+                if li == 0 and not cfg['bw'] and cfg['mode'] != 1:
+                    # base: প্রথম রঙে পুরো ছবির জায়গা ভরি, পরের রঙ ওপরে বসে; তাই মাঝে ফাঁকা থাকে না
+                    union = np.zeros(mask.shape, np.uint8)
+                    for _, m in layers:
+                        union |= m.astype(np.uint8)
+                    mask = cv2.morphologyEx(union, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)) > 0
                 if cfg['mode'] == 3:
                     clicks = []
                     s3 = engine.layer_strokes(mask, bs, 3, cfg['ratio'], 1e9, True, clicks)
@@ -1347,7 +1386,7 @@ class App:
             self.pn_code.insert(0, code)
             if data.get('need_change'):
                 self.root.clipboard_clear()
-                self.root.clipboard_append(code)
+                self.root.clipboard_append(code[1:] if stg.get('lasso') else code)
             self.pn_tool.configure(text="তুলি %d px   |   Opacity %d%%" % (stg['brush'], stg.get('opacity', 100)))
         elif kind == 'speed' and self.panel is not None:
             self.pn_speed.configure(text="%.1fx" % data['v'])

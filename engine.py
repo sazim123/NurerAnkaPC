@@ -672,3 +672,80 @@ def suggest_brush(mask):
     if len(vals) == 0:
         return 3
     return int(max(1, min(30, round(float(np.percentile(vals, 40))))))
+
+
+# ------------------------------------------------------------------ Photoshop: সমান রঙের অংশ (ল্যাসো ভরাট)
+def flat_regions(img, w, h, k=14):
+    """রিটার্ন: [(BGR, বহুভুজ)] আঁকার ক্রমে। ঘিরে রাখা বড় অংশ আগে, ভেতরেরটা পরে; একই রঙ যতটা পারা যায় একসাথে"""
+    im = cv2.medianBlur(resize_to(img, w, h), 3)
+    data = im.reshape(-1, 3).astype(np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
+    _, lab, cen = cv2.kmeans(data, k, None, crit, 3, cv2.KMEANS_PP_CENTERS)
+    lab = lab.reshape(h, w)
+    ker = np.ones((3, 3), np.uint8)
+    keep = []
+    for j in np.argsort(-np.bincount(lab.ravel(), minlength=k)):
+        m = (lab == j).astype(np.uint8)
+        if cv2.erode(m, ker).sum() < max(12, 0.3 * m.sum()):
+            continue                                    # কিনারার ঝাপসা রঙ, আসল রঙ নয়
+        if all(np.linalg.norm(cen[j] - cen[i]) > 30 for i in keep):
+            keep.append(j)
+    pal = cen[keep]
+    dist = np.stack([((data - c) ** 2).sum(axis=1) for c in pal])
+    lab = cv2.medianBlur(dist.argmin(axis=0).reshape(h, w).astype(np.uint8), 3)
+    reg = []
+    for c in range(len(pal)):
+        m = cv2.dilate((lab == c).astype(np.uint8), np.ones((2, 2), np.uint8))
+        cnts, hier = cv2.findContours(m, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+        for i, cn in enumerate(cnts):
+            area = cv2.contourArea(cn)
+            if hier[0][i][3] == -1 and area >= 4:
+                reg.append((area, c, cv2.approxPolyDP(cn, 0.7, True).reshape(-1, 2), cn))
+    reg.sort(key=lambda r: -r[0])
+    parent = [None] * len(reg)
+    for i, r in enumerate(reg):
+        pts = r[3].reshape(-1, 2)[::max(1, len(r[3]) // 9)]
+        for j in range(i - 1, -1, -1):
+            inside = sum(cv2.pointPolygonTest(reg[j][2], (float(x), float(y)), False) >= 0 for x, y in pts)
+            if inside > 0.8 * len(pts):
+                parent[i] = j
+                break
+    done, out = set(), []
+    while len(done) < len(reg):
+        ready = {}
+        for i, r in enumerate(reg):
+            if i not in done and (parent[i] is None or parent[i] in done):
+                ready[r[1]] = ready.get(r[1], 0) + r[0]
+        col = max(ready, key=ready.get)
+        for i, r in enumerate(reg):
+            if i not in done and r[1] == col and (parent[i] is None or parent[i] in done):
+                done.add(i)
+                out.append((tuple(int(v) for v in pal[col]), r[2].astype(np.float32)))
+    return out
+
+
+# ------------------------------------------------------------------ লাইন আর্ট: প্রতিটা দাগ একবার
+def lineart_strokes(mask, brush):
+    """রিটার্ন: (মাঝের রেখাগুলো, ঘন কালির অংশ)। রেখা জোড়া লাগানো হয় না, তাই আঁকা দাগের ওপর ফেরে না"""
+    m = mask.astype(np.uint8)
+    size = int(round(brush * 2)) | 1
+    thick = cv2.morphologyEx(m, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+    sk = thin_zs((m & (1 - cv2.dilate(thick, np.ones((3, 3), np.uint8)))) > 0)
+    _, comp = cv2.connectedComponents(sk.astype(np.uint8), connectivity=8)
+    total = np.bincount(comp.ravel())
+    rest = []
+    for c in trace_skeleton(sk):
+        if len(c) <= 2 and total[comp[int(c[0][1]), int(c[0][0])]] > 4:
+            continue                                    # জোড়ের ছোট খোঁচা
+        if len(c) > 4 and np.abs(c[0] - c[-1]).max() <= 1.5:
+            c = np.vstack([c, c[:1]])                   # বন্ধ গোল দাগ
+        rest.append(simplify(c, 0.7))
+    out, tail = [], np.zeros(2)
+    while rest:
+        d = [min(((c[0] - tail) ** 2).sum(), ((c[-1] - tail) ** 2).sum()) for c in rest]
+        c = rest.pop(int(np.argmin(d)))
+        if ((c[-1] - tail) ** 2).sum() < ((c[0] - tail) ** 2).sum():
+            c = c[::-1]
+        out.append(c)
+        tail = c[-1]
+    return out, thick > 0

@@ -195,6 +195,28 @@ class Painter:
                 if self.stopped:
                     return
 
+    def draw_lasso(self, pts):
+        """Photoshop: ল্যাসো দিয়ে ঘিরে Alt+Backspace-এ ভরাট, তারপর Ctrl+D"""
+        p = [(self.ox + float(x), self.oy + float(y)) for x, y in pts]
+        p.append(p[0])
+        self._last = None
+        self._move(*p[0])
+        self._wait(0.03)
+        self.mouse.down()
+        for (ax, ay), (bx, by) in zip(p, p[1:]):
+            n = max(1, int(math.hypot(bx - ax, by - ay) / 4))
+            for k in range(1, n + 1):
+                if self.stopped:
+                    break
+                self._move(ax + (bx - ax) * k / n, ay + (by - ay) * k / n)
+                self._wait(0.003)
+        self.mouse.up()
+        if not self.stopped:
+            for mod, key in ((0x12, 0x08), (0x11, 0x44)):
+                self._wait(0.08)
+                self.keys.combo(mod, key)
+            self._wait(0.06)
+
     def draw_stroke(self, pts, kind='line'):
         ox, oy = self.ox, self.oy
         step = self.fill_step if kind == 'fill' else self.step
@@ -377,7 +399,10 @@ class Painter:
                 return True
             if self._tool != 'brush':
                 if self.hotkeys or self.tool_pos.get('brush'):
-                    self._select_tool('brush')
+                    if st.get('lasso'):
+                        self.keys.tap('L')
+                    else:
+                        self._select_tool('brush')
                 else:
                     self.paused = True
                     if not self._wait_while_paused('tool', 'ফাঁকা অংশ ভরতে ব্রাশ টুল নিন, তারপর F8'):
@@ -404,6 +429,8 @@ class Painter:
             n += 1
         if i is None:
             return None
+        if any(st.get('lasso') for st in self.stages):
+            return i        # ভরাট আবার করলেই ভুল রঙ ঢেকে যায়, Undo লাগে না
         undo = self.tool_pos.get('undo')
         if undo:
             for _ in range(n):
@@ -440,7 +467,7 @@ class Painter:
                     if change:
                         if st.get('swatch'):
                             self._pick_swatch(st)
-                        if self.slider:
+                        if self.slider and not st.get('lasso'):
                             self._set_brush_px(st['brush'])
                         self.paused = True      # রঙ/তুলি ঠিক করে ▶ চাপলে শুরু
                         if not self._wait_while_paused('change', st['label']):
@@ -452,7 +479,10 @@ class Painter:
                     break
                 if self.rewind_req or not self._check_fg():
                     continue
-                self.draw_stroke(item[1], engine.unpack(item)[2])
+                if st.get('lasso'):
+                    self.draw_lasso(item[1])
+                else:
+                    self.draw_stroke(item[1], engine.unpack(item)[2])
                 if self.rewind_req:
                     log.append((i, ms[i] / 1000.0 / self.speed))
                     continue

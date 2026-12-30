@@ -393,6 +393,8 @@ class App:
         FB(br, "+", lambda: self.bump_brush(1), bg=T.SOFT, parent_bg=T.CARD, width=46, height=40, radius=12).pack(side='left', padx=6)
         tk.Label(c4, text="👉 গেমে তুলির সাইজ ঠিক এই px-এ রাখুন (আমি বলে দেব)", bg=T.CARD, fg=T.SOFT,
                  font=(T.FONT, 10)).pack(anchor='w')
+        FB(c4, "👁  আগে দেখে নিন — আঁকলে কেমন হবে", self.preview_only, bg=T.SKY, parent_bg=T.CARD,
+           height=56).pack(fill='x', pady=(8, 0))
         FB(c4, "🚀  আঁকা শুরু করুন", self.start_simple, bg=T.GREEN, parent_bg=T.CARD, height=66,
            font=(T.FONT, 18, 'bold'), radius=22).pack(fill='x', pady=8)
         self.lbl_status = tk.Label(c4, text="", bg=T.CARD, fg=T.INK, font=(T.FONT, 11), wraplength=540, justify='left')
@@ -557,6 +559,38 @@ class App:
             return
         self._auto_start = True
         self.process()
+
+    def preview_only(self):
+        if self.painter is not None or self.busy:
+            return
+        if self.img is None or self.fit is None:
+            messagebox.showinfo(APP_NAME, "আগে ছবি বাছুন (ধাপ ১) আর আঁকার জায়গা দেখান (ধাপ ২)")
+            return
+        self._auto_start = False
+        self._preview = True
+        self.process()
+
+    def show_preview(self, prev):
+        old = getattr(self, 'pv', None)
+        if old is not None and old.winfo_exists():
+            old.destroy()
+        win = self.pv = tk.Toplevel(self.root)
+        win.title("আঁকলে যেমন হবে")
+        side = min(520, (self.root.winfo_screenwidth() - 80) // 2)
+        win.photos = (bgr_to_photo(self.img, side), bgr_to_photo(prev, side))
+        for col, (title, ph) in enumerate(zip(("আসল ছবি", "আঁকলে যেমন হবে"), win.photos)):
+            tk.Label(win, text=title, font=('Nirmala UI', 13, 'bold')).grid(row=0, column=col, pady=4)
+            tk.Label(win, image=ph, relief='solid', bd=1).grid(row=1, column=col, padx=8)
+        tk.Label(win, text=self.lbl_est.cget('text'), wraplength=900, fg='#06c').grid(row=2, column=0, columnspan=2, pady=6)
+
+        def go():
+            win.destroy()
+            self.start()
+        tk.Button(win, text="🚀 এটাই আঁকো", font=('Nirmala UI', 13, 'bold'), bg='#d9f2d9',
+                  command=go).grid(row=3, column=0, pady=8)
+        tk.Button(win, text="✖ বন্ধ করে সেটিং বদলাব", font=('Nirmala UI', 12),
+                  command=win.destroy).grid(row=3, column=1, pady=8)
+        win.lift()
 
     def scale(self, parent, text, var, a, b, res):
         tk.Label(parent, text=text, wraplength=560, justify='left').pack(anchor='w', padx=12 if parent is not self.box_bw and parent is not self.box_col else 0)
@@ -1025,27 +1059,19 @@ class App:
                     sx = engine.layer_strokes(engine.cleanup(m, 60), bs, 0, cfg['ratio'])
                     if sx:
                         layer_stages.append([dict(draw_stage(col, bs, sx, name), opacity=30)])
-            # প্রিভিউ (বাকেট-ফিলসহ) ও লিক পরীক্ষা
-            prev = np.full((h, w, 3), 255, np.uint8)
-            first = layers[0][0]
-            if sum(first) / 3.0 > 170:
-                prev[:] = (32, 32, 32)
-            warn = ""
-            for (col, mask), stages in zip(layers, layer_stages):
-                can = np.zeros((h, w), np.uint8)
+            # প্রিভিউ: যে ক্রমে আঁকা হবে সেই ক্রমেই
+            prev = np.full((h, w, 3), 32 if (cfg['bw'] and cfg['white']) else 255, np.uint8)
+            sw = cfg.get('swatches') or []
+            for stages in layer_stages:
                 for stg in stages:
-                    if stg.get('kind') == 'click':
-                        ff = np.zeros((h + 2, w + 2), np.uint8)
-                        for (x, y) in stg['points']:
-                            xi, yi = int(round(x)), int(round(y))
-                            if 0 <= xi < w and 0 <= yi < h and can[yi, xi] == 0:
-                                cv2.floodFill(can, ff, (xi, yi), 255)
-                    else:
-                        can |= engine.simulate(stg['strokes'], w, h, stg['brush'])
-                prev[can > 0] = col
-                ink = can > 0
-                if cfg['mode'] == 3 and ink.sum() > 0 and (ink & ~mask).sum() > 0.5 * max(1, mask.sum()):
-                    warn = "  ⚠ ফিল লিক করতে পারে — তুলি একটু বড় করে আবার প্রসেস করুন"
+                    col = stg['color']
+                    if sw:
+                        t = min(sw, key=lambda t: sum((t[2 + n] - col[n]) ** 2 for n in range(3)))
+                        col = t[2:5]
+                    ink = engine.simulate(stg['strokes'], w, h, stg['brush']) > 0
+                    a = stg.get('opacity', 100) / 100.0
+                    prev[ink] = (prev[ink] * (1 - a) + np.array(col) * a).astype(np.uint8)
+            warn = ""
             try:
                 sug = engine.suggest_brush(layers[0][1])
                 warn += "  💡 ছবির লাইন/দাগের সাধারণ মোটা ≈ %d px — তুলি এর কাছাকাছি রাখুন (এখন %d px)" % (sug, bs)
@@ -1285,6 +1311,7 @@ class App:
         if kind == 'proc_err':
             self.busy = False
             self._auto_start = False
+            self._preview = False
             self.lbl_status.configure(text=data[0])
         elif kind == 'say':
             self.say(data[0], data[1] if len(data) > 1 else None)
@@ -1302,6 +1329,9 @@ class App:
             self.lbl_prev.configure(image=self.photo_prev)
             self.lbl_status.configure(text="প্রস্তুত ✔ — রঙের স্তর: %d টি%s" % (len(layers), warn))
             self.update_estimate()
+            if getattr(self, '_preview', False):
+                self._preview = False
+                self.show_preview(prev)
             if self._auto_start:
                 self._auto_start = False
                 b = int(self.cfg['brush_small'])

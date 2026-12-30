@@ -9,6 +9,7 @@
   * আঁকা শেষে স্ক্রিন দেখে ফাঁকা অংশ খুঁজে আবার কালি করে (যাচাই)
 """
 import math
+import threading
 import time
 
 import numpy as np
@@ -67,6 +68,9 @@ class Painter:
         self.notify = notify
         self.paused = False
         self.stopped = False
+        self.speed = float(cfg.get('speed', 1.0))
+        self.rewind_req = False
+        self._listening = False
         self.ignore_rects = []
         self._hwnd0 = None
         self._last = None
@@ -88,6 +92,33 @@ class Painter:
     def stop(self):
         self.stopped = True
 
+    def rewind(self):
+        self.rewind_req = True
+        self.paused = False
+
+    def faster(self, f=1.25):
+        self.speed = min(5.0, max(0.3, self.speed * f))
+        self.notify('speed', v=self.speed)
+
+    def _wait(self, sec):
+        precise_sleep(sec / self.speed)
+
+    def _listen(self):
+        # আলাদা থ্রেড: আঁকার বিরতির মাঝেও কী-চাপ হারায় না
+        while self._listening:
+            k = self.keys
+            if k.pressed('ESC'):
+                self.stopped = True
+            if k.edge('F8'):
+                self.paused = not self.paused
+            if k.edge('F6'):
+                self.rewind()
+            if k.edge('F4'):
+                self.faster(1.25)
+            if k.edge('F7'):
+                self.faster(0.8)
+            time.sleep(0.02)
+
     # ---- সময়
     def _stroke_ms(self, item):
         _, p, kind = engine.unpack(item)
@@ -106,7 +137,7 @@ class Painter:
 
     # ---- কী পরীক্ষা
     def _poll_keys(self):
-        if self.keys is None:
+        if self.keys is None or self._listening:
             return
         if self.keys.pressed('ESC'):
             self.stopped = True
@@ -126,7 +157,7 @@ class Painter:
             return False
         self._hwnd0 = None           # রিজিউমের পর ফোরগ্রাউন্ড আবার মাপব
         self.notify('resumed')
-        time.sleep(0.3)
+        time.sleep(0.8)
         return True
 
     def _check_fg(self):
@@ -158,7 +189,7 @@ class Painter:
         for j in range(1, k + 1):
             t = j / float(k)
             self._move(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-            precise_sleep(self.travel_delay)
+            self._wait(self.travel_delay)
             if j % 25 == 0:
                 self._poll_keys()
                 if self.stopped:
@@ -171,9 +202,9 @@ class Painter:
         x0 = ox + float(pts[0][0])
         y0 = oy + float(pts[0][1])
         self._travel(x0, y0)                 # ধীরে পৌঁছাই
-        precise_sleep(max(self.hold, self.settle))   # থিতু হই — গেমের তুলির ডগা ধরুক
+        self._wait(max(self.hold, self.settle))   # থিতু হই — গেমের তুলির ডগা ধরুক
         self.mouse.down()
-        precise_sleep(self.hold * 0.6)       # শুরুর বিন্দু ধরা পড়ুক
+        self._wait(self.hold * 0.6)       # শুরুর বিন্দু ধরা পড়ুক
         px, py = x0, y0
         cnt = 0
         for i in range(1, n):
@@ -184,18 +215,30 @@ class Painter:
             for j in range(1, k + 1):
                 t = j / float(k)
                 self._move(px + (x1 - px) * t, py + (y1 - py) * t)
-                precise_sleep(self.delay)
+                self._wait(self.delay)
+                if self.paused:
+                    here = self._last
+                    if not self._wait_while_paused('pause', 'পজ'):
+                        break
+                    if self.rewind_req:
+                        break
+                    self._last = None
+                    self._move(*here)
+                    self._wait(self.settle)
+                    self.mouse.down()
+                if self.rewind_req:
+                    break
                 cnt += 1
                 if cnt % 25 == 0:
                     self._poll_keys()
                     if self.stopped:
                         break
             px, py = x1, y1
-            if self.stopped:
+            if self.stopped or self.rewind_req:
                 break
-        precise_sleep(self.hold)             # শেষ বিন্দুতে থামি (স্টেডি ধরুক)
+        self._wait(self.hold)             # শেষ বিন্দুতে থামি (স্টেডি ধরুক)
         self.mouse.up()
-        precise_sleep(self.off)              # কালি বন্ধ — অন্তত এক সেকেন্ড, তারপরেই অন্য জায়গায়
+        self._wait(self.off)              # কালি বন্ধ — অন্তত এক সেকেন্ড, তারপরেই অন্য জায়গায়
 
     def click_at(self, x, y, absolute=False):
         if absolute:
@@ -351,87 +394,87 @@ class Painter:
             self.notify('verified', missing=int(miss.sum()))
         return True
 
-    # ---- মূল লুপ
+    # ---- মূল লুপ: সব স্ট্রোক এক সারিতে, তাই ৩০ সেকেন্ড পিছনে যাওয়া যায়
+    def _do_rewind(self, log):
+        self.rewind_req = False
+        sec, n, i = 0.0, 0, None
+        while log and sec < 30.0:
+            i, d = log.pop()
+            sec += d
+            n += 1
+        if i is None:
+            return None
+        undo = self.tool_pos.get('undo')
+        if undo:
+            for _ in range(n):
+                self.click_at(undo[0], undo[1], absolute=True)
+        self.paused = True
+        self._wait_while_paused('tool', 'পিছনে গেছি' if undo else 'গেমে %d বার Undo করুন' % n)
+        return i
+
     def run(self):
         result = 'done'
         try:
+            if self.keys is not None:
+                self._listening = True
+                threading.Thread(target=self._listen, daemon=True).start()
             if self.verify_on:
                 self._capture_bg()
-            nst = len(self.stages)
-            prev = None
-            last_draw_brush = None
-            for si, st in enumerate(self.stages):
-                if self.stopped:
-                    break
-                kind = st.get('kind', 'draw')
-                need = False
-                reason = st['label']
-                fill_only = False
-                color_changed = (prev is None) or (st['color'] != prev['color'])
-                brush_changed = (kind == 'draw') and (last_draw_brush is None or abs(st['brush'] - last_draw_brush) > 0.01)
-                auto_done = False
-                if prev is None:
-                    # শুরুতেই শেখানো থাকলে রঙ ও তুলি নিজে ঠিক করে
-                    if st.get('swatch') and self._pick_swatch(st):
-                        auto_done = True
-                    if kind == 'draw' and self.slider:
-                        self._set_brush_px(st['brush'])
-                else:
-                    if color_changed:
+            work = [(si, it) for si, st in enumerate(self.stages) for it in st['strokes']]
+            ms = [self._stroke_ms(it) for _, it in work]
+            total = max(1.0, sum(ms))
+            log, i, cur, setting = [], 0, None, None
+            while i < len(work) and not self.stopped:
+                if self.rewind_req:
+                    j = self._do_rewind(log)
+                    i, cur, setting = (i if j is None else j), None, None
+                    continue
+                si, item = work[i]
+                st = self.stages[si]
+                if si != cur:
+                    cur = si
+                    key = (tuple(st['color']), st['brush'], st.get('opacity', 100))
+                    change = key != setting
+                    setting = key
+                    self.notify('stage', index=si, count=len(self.stages), stage=st, need_change=change)
+                    if change:
                         if st.get('swatch'):
                             self._pick_swatch(st)
-                            auto_done = True
-                        else:
-                            need = True
-                    if brush_changed:
                         if self.slider:
                             self._set_brush_px(st['brush'])
-                        else:
-                            need = True
-                    if kind == 'click' and self.fill_pause and not need:
-                        need = True
-                        fill_only = True
-                self.notify('stage', index=si, count=nst, stage=st, need_change=need)
-                if need:
-                    self.paused = True
-                    if not self._wait_while_paused('fill' if fill_only else 'change', reason):
-                        break
-                prev = st
-                if kind == 'draw':
-                    last_draw_brush = st['brush']
-                self._select_tool(st.get('tool', 'brush'))
-                if kind == 'click':
-                    for k, (x, y) in enumerate(st['points']):
-                        self._poll_keys()
-                        if self.stopped:
+                        self.paused = True      # রঙ/তুলি ঠিক করে ▶ চাপলে শুরু
+                        if not self._wait_while_paused('change', st['label']):
                             break
-                        if self.paused and not self._wait_while_paused('pause', 'পজ'):
-                            break
-                        if not self._check_fg():
-                            break
-                        self.click_at(x, y)
-                        if self._hwnd0 is None:
-                            self._hwnd0 = self.mouse.foreground()
-                        self.done_ms += self._click_ms()
-                        left = max(0.0, (self.total_ms - self.done_ms) / 1000.0)
-                        self.notify('progress', pct=int(100.0 * self.done_ms / max(1.0, self.total_ms)), eta=left)
-                else:
-                    if not self._draw_items(st['strokes']):
-                        break
-                if self.stopped:
+                        if self.rewind_req:
+                            continue
+                    self._select_tool('brush')
+                if self.paused and not self._wait_while_paused('pause', 'পজ'):
                     break
-                if not self._verify(st):
-                    break
+                if self.rewind_req or not self._check_fg():
+                    continue
+                self.draw_stroke(item[1], engine.unpack(item)[2])
+                if self.rewind_req:
+                    log.append((i, ms[i] / 1000.0 / self.speed))
+                    continue
+                if self._hwnd0 is None:
+                    self._hwnd0 = self.mouse.foreground()
+                log.append((i, ms[i] / 1000.0 / self.speed))
+                i += 1
+                left = sum(ms[i:])
+                self.notify('progress', pct=int(100 - 100.0 * left / total), eta=left / 1000.0 / self.speed)
+                if i == len(work) or work[i][0] != si:
+                    if not self._verify(st):
+                        break
             if self.stopped:
                 result = 'stopped'
         finally:
+            self._listening = False
             try:
                 self.mouse.up()
             except Exception:
                 pass
         self.notify('finished', result=result)
         return result
-
 
     # ---- ট্রাভেল টেস্ট: কোন পদ্ধতিতে দুই দাগের মাঝে সংযোগ-দাগ পড়ে তা দেখার জন্য
     def run_test(self, mouse_alt=None):

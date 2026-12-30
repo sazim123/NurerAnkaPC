@@ -65,7 +65,7 @@ if IS_WIN:
         sw_, sh_ = screen_size()
         return grab_region(0, 0, sw_, sh_)
 
-    _VK = {'F8': 0x77, 'ESC': 0x1B}
+    _VK = {'F8': 0x77, 'F4': 0x73, 'F6': 0x75, 'F7': 0x76, 'ESC': 0x1B}
 
     class Keys:
         def __init__(self):

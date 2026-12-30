@@ -67,9 +67,35 @@ def cleanup(mask, min_area):
     return ~inv
 
 
+def merge_shades(centers, lab):
+    """একই রঙের হালকা-গাঢ় শেড সবচেয়ে বড় শেডটার সাথে মিশিয়ে দেয়"""
+    hsv = cv2.cvtColor(np.uint8([centers]), cv2.COLOR_BGR2HSV)[0].astype(int)
+
+    def grey(s, v):
+        if v < 60:
+            return 'k'
+        if s < 45:
+            return 'w' if v > 190 else 'g'
+        return None
+    out = np.arange(len(centers))
+    reps = []
+    for j in np.argsort(-np.bincount(lab, minlength=len(centers))):
+        h, s, v = hsv[j]
+        for r in reps:
+            h2, s2, v2 = hsv[r]
+            a, b = grey(s, v), grey(s2, v2)
+            if (a == b) if (a or b) else (min(abs(h - h2), 180 - abs(h - h2)) <= 9
+                                           and abs(s - s2) <= 110 and abs(v - v2) <= 110):
+                out[j] = r
+                break
+        else:
+            reps.append(j)
+    return out[lab]
+
+
 # ------------------------------------------------------------------ রঙের স্তর
 def build_layers(img_bgr, w, h, bw=True, draw_white=False, thr=128, colors=4,
-                 min_area=6, skip_biggest=False):
+                 min_area=6, skip_biggest=False, merge=False):
     """[(color_bgr(tuple), mask(bool HxW))] — বড় স্তর আগে"""
     im = resize_to(img_bgr, w, h)
     layers = []
@@ -83,11 +109,14 @@ def build_layers(img_bgr, w, h, bw=True, draw_white=False, thr=128, colors=4,
         data = im.reshape(-1, 3).astype(np.float32)
         step = max(1, len(data) // 40000)
         sample = data[::step]
-        k = int(max(2, min(colors, 12)))
+        k = int(max(2, min(colors, 24)))
         crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 15, 1.0)
         _, _, centers = cv2.kmeans(sample, k, None, crit, 3, cv2.KMEANS_PP_CENTERS)
         d = ((data[:, None, :] - centers[None, :, :]) ** 2).sum(axis=2)
-        lab = d.argmin(axis=1).reshape(h, w)
+        flat = d.argmin(axis=1)
+        if merge:
+            flat = merge_shades(centers, flat)
+        lab = flat.reshape(h, w)
         items = []
         for j in range(k):
             m = lab == j
@@ -101,7 +130,9 @@ def build_layers(img_bgr, w, h, bw=True, draw_white=False, thr=128, colors=4,
             if m.any():
                 layers.append((col, m))
         if skip_biggest and len(layers) > 1:
-            layers.pop(0)
+            # ব্যাকগ্রাউন্ড = ছবির কিনারায় যে রঙ সবচেয়ে বেশি
+            edge = [m[0].sum() + m[-1].sum() + m[:, 0].sum() + m[:, -1].sum() for _, m in layers]
+            layers.pop(int(np.argmax(edge)))
     return layers
 
 

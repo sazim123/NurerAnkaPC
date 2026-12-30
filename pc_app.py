@@ -206,7 +206,7 @@ class App:
 
         self.box_col = tk.Frame(p)
         self.v_colors = tk.IntVar(value=c['colors'])
-        self.scale(self.box_col, "রঙের সংখ্যা (কয়টা রঙে ভাগ করবে)", self.v_colors, 2, 12, 1)
+        self.scale(self.box_col, "রঙের সংখ্যা", self.v_colors, 2, 24, 1)
         self.v_skip = tk.IntVar(value=1 if c['skip_biggest'] else 0)
         tk.Checkbutton(self.box_col, text="সবচেয়ে বড় রঙ (সাধারণত ব্যাকগ্রাউন্ড) আঁকবেন না", variable=self.v_skip).pack(anchor='w')
         self.box_col.pack(fill='x', padx=24)
@@ -296,15 +296,6 @@ class App:
         crow.pack(anchor='w', padx=12)
         self.lbl_calib = tk.Label(p, text=self.calib_text(), fg='#666', wraplength=560, justify='left')
         self.lbl_calib.pack(**pad)
-        tk.Label(p, text="AI সংযোগ (ঐচ্ছিক) — লাইব্রেরিতে না থাকা বস্তু AI দিয়ে বানাতে; OpenAI-সামঞ্জস্যপূর্ণ API key লাগে",
-                 wraplength=560, justify='left', font=('Nirmala UI', 10, 'bold')).pack(**pad)
-        self.v_aikey = tk.StringVar(value=c['ai_key'])
-        tk.Entry(p, textvariable=self.v_aikey, width=46, show='*').pack(anchor='w', padx=12)
-        self.v_aiurl = tk.StringVar(value=c['ai_url'])
-        tk.Entry(p, textvariable=self.v_aiurl, width=46).pack(anchor='w', padx=12, pady=2)
-        self.v_aimodel = tk.StringVar(value=c['ai_model'])
-        tk.Entry(p, textvariable=self.v_aimodel, width=30).pack(anchor='w', padx=12)
-        tk.Button(p, text="✨ AI দিয়ে উপরের নামের ছবি বানান (পরীক্ষামূলক)", command=self.ai_object).pack(fill='x', padx=12, pady=3)
         tk.Button(p, text="⚡ ফাস্ট মোড — দ্রুত অ্যাপে (Photoshop/Krita/Paint) কয়েক সেকেন্ডে", command=self.fast_mode,
                   bg='#d9f2d9').pack(fill='x', padx=12, pady=3)
         tk.Button(p, text="🎮 Roblox ড্রয়িং গেমের জন্য সেটিং এক ক্লিকে", command=self.roblox_preset,
@@ -380,6 +371,18 @@ class App:
                                   wraplength=540, justify='left')
         self.lbl_guide.pack(anchor='w')
 
+        o = T.card(p, '⚙', "কেমন আঁকবেন?", T.CORAL)
+        rb = dict(bg=T.CARD, activebackground=T.CARD, fg=T.INK, font=(T.FONT, 12), anchor='w')
+        for text, val in (("রঙিন ছবি", 0), ("সাদা-কালো ছবি (নিজে ধরবে)", 1)):
+            tk.Radiobutton(o, text=text, variable=self.v_bw, value=val, command=self.toggle_type, **rb).pack(fill='x')
+        for name, text, on in (('bg', "ব্যাকগ্রাউন্ডও আঁকবে", 1), ('merge', "কাছাকাছি শেড এক রঙ করবে (সময় বাঁচে)", 1),
+                               ('shade', "শেষে আলো-ছায়া (Opacity ৩০%)", 0), ('manual', "বালতি আমি নিজে দেব (শুধু আউটলাইন)", 0),
+                               ('four', "⏱ ৪ মিনিটের প্রতিযোগিতা", 0)):
+            var = tk.IntVar(value=int(self.cfg.get(name, on)))
+            setattr(self, 'v_' + name, var)
+            tk.Checkbutton(o, text=text, variable=var, **rb).pack(fill='x')
+        tk.Scale(o, from_=3, to=24, orient='horizontal', variable=self.v_colors, label="রঙের সংখ্যা", bg=T.CARD).pack(fill='x')
+
         # ধাপ ৪
         c4 = T.card(p, '৪', "আঁকা শুরু!", T.GREEN)
         br = tk.Frame(c4, bg=T.CARD)
@@ -446,7 +449,6 @@ class App:
         self.preset(pr['timing'])
         if key in ('A', 'B'):
             self.v_small.set(5)
-            self.v_bw.set(1)
             self.v_fg.set(1)
             self.toggle_type()
         self.read_ui()
@@ -592,9 +594,6 @@ class App:
         c['travel_step'] = int(self.v_tstep.get())
         c['travel_delay'] = int(self.v_tdelay.get())
         c['settle'] = int(self.v_settle.get())
-        c['ai_key'] = self.v_aikey.get().strip()
-        c['ai_url'] = self.v_aiurl.get().strip() or 'https://api.openai.com/v1'
-        c['ai_model'] = self.v_aimodel.get().strip() or 'gpt-image-1'
         c['verify'] = self.v_verify.get() == 1
         c['verify_passes'] = int(self.v_vpass.get())
         c['hotkeys'] = self.v_hotkeys.get() == 1
@@ -602,7 +601,19 @@ class App:
         c['countdown'] = int(self.v_count.get())
         c['fg_pause'] = self.v_fg.get() == 1
         c['mouse_mode'] = self.v_mm.get()
+        for k in ('bg', 'merge', 'shade', 'manual', 'four'):
+            c[k] = getattr(self, 'v_' + k).get() == 1
+        c['skip_biggest'] = not c['bg']
+        c['mode'] = 1 if c['manual'] else 0
+        c['two_pass'] = True
+        c['speed'] = 1.0
+        if c['manual']:
+            c['verify'] = False
         save_settings(c)
+        if c['four']:
+            c.update(colors=min(c['colors'], 8), merge=True, min_area=max(c['min_area'], 40), brush_big=16,
+                     brush_small=7, step=4, fill_step=10, delay=8, hold=60, off=120, settle=150,
+                     travel_step=30, travel_delay=5, verify=False)
 
     def preset(self, name):
         # (সরু স্টেপ, ভরাট স্টেপ, বিরতি ms, অপেক্ষা ms, কালি-বন্ধ ms, যাত্রা, যাত্রা-স্টেপ, যাত্রা-বিরতি, থিতু ms)
@@ -781,6 +792,13 @@ class App:
 
     def set_image(self, img, label):
         self.img = img
+        hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+        colorful = float(((hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 60)).mean()) > 0.03
+        self.v_bw.set(0 if colorful else 1)
+        if not colorful:
+            t = cv2.threshold(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[0]
+            self.v_thr.set(int(min(220, max(60, t))))
+        self.toggle_type()
         self.layers = []
         self.layer_stages = []
         self.lbl_src.configure(text=label)
@@ -939,7 +957,7 @@ class App:
             w, h = fit
             layers = engine.build_layers(img, w, h, bw=cfg['bw'], draw_white=cfg['white'], thr=cfg['thr'],
                                          colors=cfg['colors'], min_area=cfg['min_area'],
-                                         skip_biggest=cfg['skip_biggest'])
+                                         skip_biggest=cfg['skip_biggest'], merge=cfg['merge'])
             if not layers:
                 self.q.put(('proc_err', "কিছু পাওয়া যায়নি — রঙ/সীমা বদলান"))
                 return
@@ -995,6 +1013,18 @@ class App:
                 for (vcol, vmask), vst in zip(layers, layer_stages):
                     if vst:
                         vst[-1]['verify'] = {'mask': vmask, 'color': vcol}
+            if cfg['shade'] and not cfg['bw'] and not cfg['manual']:
+                L = cv2.cvtColor(engine.resize_to(img, w, h), cv2.COLOR_BGR2GRAY).astype(int)
+                dark = np.zeros((h, w), dtype=bool)
+                lite = dark.copy()
+                for _, m in layers:
+                    base = np.median(L[m])
+                    dark |= m & (L < base - 25)
+                    lite |= m & (L > base + 25)
+                for col, m, name in (((0, 0, 0), dark, "ছায়া"), ((255, 255, 255), lite, "আলো")):
+                    sx = engine.layer_strokes(engine.cleanup(m, 60), bs, 0, cfg['ratio'])
+                    if sx:
+                        layer_stages.append([dict(draw_stage(col, bs, sx, name), opacity=30)])
             # প্রিভিউ (বাকেট-ফিলসহ) ও লিক পরীক্ষা
             prev = np.full((h, w, 3), 255, np.uint8)
             first = layers[0][0]
@@ -1143,9 +1173,12 @@ class App:
         keys = winmouse.Keys()
         self._runner = runner
         self.painter = painter.Painter(mouse, keys, stages, origin, pcfg, lambda k, **kw: self.q.put((k, kw)))
+        if self.cfg.get('four') and runner == 'run':
+            need = sum(self.painter._stage_ms(st) for st in stages) / 1000.0
+            self.painter.speed = min(4.0, max(1.0, need / 200.0))
         self.make_panel(stages)
         self.root.withdraw()
-        self.count_down(int(self.cfg['countdown']))
+        self.count_down(int(self.cfg['countdown']) if runner == 'test' else 0)
 
     def make_panel(self, stages):
         pn = tk.Toplevel(self.root)
@@ -1157,7 +1190,7 @@ class App:
             pass
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        pw, ph = 400, 210
+        pw, ph = 420, 320
         cands = [(sw - pw - 10, 10), (10, 10), (sw - pw - 10, sh - ph - 70), (10, sh - ph - 70)]
         rc = self.rect
 
@@ -1184,6 +1217,18 @@ class App:
         self.pn_btn = tk.Button(pn, text="পজ (F8)", width=12, command=self.toggle_pause)
         self.pn_btn.grid(row=4, column=0, columnspan=2, padx=6, pady=6)
         tk.Button(pn, text="থামান (Esc)", width=12, command=self.stop_draw).grid(row=4, column=2, padx=6, pady=6)
+        self.pn_code = tk.Entry(pn, font=('Consolas', 22, 'bold'), width=10, justify='center')
+        self.pn_code.grid(row=5, column=0, columnspan=3, pady=2)
+        self.pn_tool = tk.Label(pn, font=('Nirmala UI', 11, 'bold'))
+        self.pn_tool.grid(row=6, column=0, columnspan=3)
+        row = tk.Frame(pn)
+        row.grid(row=7, column=0, columnspan=3, pady=4)
+        for text, cmd in (("⏪ ৩০ সে. (F6)", lambda: self.painter and self.painter.rewind()),
+                          ("🐢 (F7)", lambda: self.painter and self.painter.faster(0.8)),
+                          ("🐇 (F4)", lambda: self.painter and self.painter.faster(1.25))):
+            tk.Button(row, text=text, command=cmd).pack(side='left', padx=3)
+        self.pn_speed = tk.Label(row, text="%.1fx" % self.painter.speed)
+        self.pn_speed.pack(side='left')
 
     def count_down(self, n):
         if self.painter is None:
@@ -1267,6 +1312,15 @@ class App:
             stg = data['stage']
             self.pn_swatch.configure(bg=hexcolor(stg['color']))
             self.pn_stage.configure(text="ধাপ %d/%d — %s" % (data['index'] + 1, data['count'], stg['label']))
+            code = hexcolor(stg['color']).upper()
+            self.pn_code.delete(0, 'end')
+            self.pn_code.insert(0, code)
+            if data.get('need_change'):
+                self.root.clipboard_clear()
+                self.root.clipboard_append(code)
+            self.pn_tool.configure(text="তুলি %d px   |   Opacity %d%%" % (stg['brush'], stg.get('opacity', 100)))
+        elif kind == 'speed' and self.panel is not None:
+            self.pn_speed.configure(text="%.1fx" % data['v'])
         elif kind == 'paused' and self.panel is not None:
             kd = data.get('kind')
             if kd == 'fill':
@@ -1290,14 +1344,14 @@ class App:
                 except Exception:
                     pass
             elif data.get('kind') == 'change':
-                self.pn_msg.configure(text="⏸ ড্রয়িং অ্যাপে এই রঙ ও তুলির সাইজ ঠিক করুন, তারপর F8 চাপুন", fg='#c40')
+                self.pn_msg.configure(text="⏸ নিচের রঙ কোড (কপি হয়ে আছে) ও তুলি বসান, তারপর ▶ বা F8", fg='#c40')
                 try:
                     self.root.bell()
                 except Exception:
                     pass
             else:
                 self.pn_msg.configure(text="⏸ %s — F8 চাপলে চলবে" % data.get('msg', 'পজ'), fg='#c40')
-            self.pn_btn.configure(text="চালু (F8)")
+            self.pn_btn.configure(text="▶ চালু (F8)")
         elif kind == 'online':
             img, msg = data
             if img is None:
